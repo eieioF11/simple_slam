@@ -1,7 +1,8 @@
 /**:
   ros__parameters:
     pose_graph_optimizer:
-      use_imu: false
+      use_imu: true
+      imu_acc_scale: 9.80665
       T_lidar_imu: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] # T_lidar_imu: [x, y, z, qx, qy, qz, qw]
       # LiDAR-IMU transformations for typical sensors (Do not trust these values blindly!):
       # Ouster OS0: [0.006, -0.012, 0.008, 0.0, 0.0, 0.0, 1.0]

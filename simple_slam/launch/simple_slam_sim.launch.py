@@ -54,12 +54,14 @@ def generate_launch_description():
                 name='scan_matcher',
                 parameters=[scan_matcher_param],
                 remappings=[
-                    ('in_points', '/livox/points'),
+                    # ('in_points', '/livox/lidar'),
+                    # ('in_points', '/livox/points'),
                     # ('in_points', '/os_cloud_node/points'),
-                    # ('in_points', '/tugbot/points'),
+                    ('in_points', '/tugbot/points'),
                     # ('in_scan', '/scan'),
                     # ('imu', '/livox/imu'),
-                    ('imu', '/os_cloud_node/imu'),
+                    # ('imu', '/os_cloud_node/imu'),
+                    ('imu', '/tugbot/imu'),
                 ],
                 extra_arguments=[{"use_intra_process_comms": True}],
             ),
@@ -72,8 +74,8 @@ def generate_launch_description():
                 extra_arguments=[{"use_intra_process_comms": True}],
                 remappings=[
                     # ('imu', '/livox/imu'),
-                    ('imu', '/os_cloud_node/imu'),
-                    # ('imu', '/tugbot/imu'),
+                    # ('imu', '/os_cloud_node/imu'),
+                    ('imu', '/tugbot/imu'),
                 ],
             ),
             #Map Builder

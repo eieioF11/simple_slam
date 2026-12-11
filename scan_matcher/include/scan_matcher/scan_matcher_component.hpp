@@ -68,6 +68,13 @@ using namespace std::chrono_literals;
 
 namespace simple_slam {
 
+  void normalizePose(Eigen::Matrix4d& pose) {
+    Eigen::Matrix3d R = pose.block<3, 3>(0, 0);
+    Eigen::Quaterniond q(R);
+    q.normalize();
+    pose.block<3, 3>(0, 0) = q.toRotationMatrix();
+  }
+
   template <typename POINT_TYPE>
   std::vector<Eigen::Vector3f> to_vector_cloud(const pcl::PointCloud<POINT_TYPE>& cloud) {
     std::vector<Eigen::Vector3f> points;
@@ -115,7 +122,9 @@ namespace simple_slam {
       SGICP_VOXEL_RESOLUTION               = param<double>("scan_matcher.sgicp.voxel_resolution", 1.0);
       SGICP_REGISTRATION_TYPE              = param<std::string>("scan_matcher.sgicp.registration_type", "VGICP");
 
-      use_imu_                = param<bool>("scan_matcher.use_imu", false);
+      use_imu_       = param<bool>("scan_matcher.use_imu", false);
+      imu_acc_scale_ = param<double>("scan_matcher.imu_acc_scale", 1.0);
+
       std::vector<double> ext = param<std::vector<double>>("scan_matcher.T_lidar_imu", {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0});
       if (ext.size() == 7) {
         Eigen::Quaterniond q(ext[6], ext[3], ext[4], ext[5]);
@@ -206,6 +215,7 @@ namespace simple_slam {
     int keyframe_id_counter_ = 0;
 
     bool use_imu_;
+    double imu_acc_scale_;
     Eigen::Matrix3d T_lidar_imu_rot_;
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
     Eigen::Vector3d latest_gravity_ = Eigen::Vector3d(0, 0, 9.81);
@@ -228,7 +238,8 @@ namespace simple_slam {
     std::atomic<bool> is_2d_mode_{false};
 
     void imu_callback(const sensor_msgs::msg::Imu::SharedPtr msg) {
-      Eigen::Vector3d acc(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z);
+      Eigen::Vector3d acc(msg->linear_acceleration.x * imu_acc_scale_, msg->linear_acceleration.y * imu_acc_scale_,
+                          msg->linear_acceleration.z * imu_acc_scale_);
       if (!gravity_initialized_) {
         latest_gravity_      = acc;
         gravity_initialized_ = true;
@@ -291,6 +302,7 @@ namespace simple_slam {
                                              Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX()))
                                                 .toRotationMatrix();
           current_pose_.block<3, 3>(0, 0) = R;
+          normalizePose(current_pose_);
           RCLCPP_INFO(this->get_logger(), "ScanMatcher Gravity Alignment Applied: Roll=%.3f, Pitch=%.3f", roll, pitch);
 
           pcl::transformPointCloud(*downsampled_cloud, *downsampled_cloud, current_pose_.cast<float>());
@@ -308,13 +320,18 @@ namespace simple_slam {
         out_msg.header.frame_id = odom_frame_id_;
         out_msg.header.stamp    = msg->header.stamp;
         out_cloud_pub_->publish(out_msg);
-        publish_keyframe_odom(msg->header.stamp, current_pose_);
+
+        publish_keyframe_odom(msg->header.stamp, current_pose_, true);
         return;
       }
 
       Eigen::Matrix4d velocity = previous_pose_.inverse() * current_pose_;
-      double v_trans           = velocity.block<3, 1>(0, 3).norm();
-      double v_rot             = Eigen::AngleAxisd(velocity.block<3, 3>(0, 0)).angle();
+      normalizePose(velocity);
+
+      double v_trans = velocity.block<3, 1>(0, 3).norm();
+      Eigen::Quaterniond q_vel(velocity.block<3, 3>(0, 0));
+      double v_rot = Eigen::AngleAxisd(q_vel).angle();
+
       if (v_trans < STOP_VELOCITY_TRANS && v_rot < STOP_VELOCITY_ROT) {
         velocity = Eigen::Matrix4d::Identity();
       }
@@ -326,56 +343,79 @@ namespace simple_slam {
       }
 
       Eigen::Matrix4d initial_guess = current_pose_ * velocity;
+      normalizePose(initial_guess);
 
       auto result = scan_matching<PCL_POINT_TYPE>(local_map_, downsampled_cloud, initial_guess);
-      if (result.has_value()) {
-        auto [score, tmat, aligned_cloud] = result.value();
+
+      pcl::PointCloud<PCL_POINT_TYPE>::Ptr aligned_cloud(new pcl::PointCloud<PCL_POINT_TYPE>);
+      bool match_success = result.has_value();
+
+      if (match_success) {
+        auto [score, tmat, aligned] = result.value();
         RCLCPP_DEBUG(this->get_logger(), "Scan matching successful. Fitness score: %f", score);
 
         if (is_2d_mode_) {
-          tmat(2, 3) = 0.0;
-          double yaw = std::atan2(tmat(1, 0), tmat(0, 0));
-          Eigen::Matrix3d rot2d;
-          rot2d                  = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+          tmat(2, 3)             = 0.0;
+          double yaw             = std::atan2(tmat(1, 0), tmat(0, 0));
+          Eigen::Matrix3d rot2d  = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
           tmat.block<3, 3>(0, 0) = rot2d;
-          pcl::transformPointCloud(*downsampled_cloud, aligned_cloud, tmat);
+          pcl::transformPointCloud(*downsampled_cloud, *aligned_cloud, tmat.cast<float>());
+        } else {
+          *aligned_cloud = aligned;
         }
 
         previous_pose_ = current_pose_;
         current_pose_  = tmat;
+      } else {
+        RCLCPP_WARN(this->get_logger(), "Scan matching failed. Using initial_guess as current pose.");
 
-        publish_tf(msg->header.stamp, current_pose_);
+        Eigen::Vector3d t = velocity.block<3, 1>(0, 3) * 0.8;
+        Eigen::AngleAxisd aa(Eigen::Quaterniond(velocity.block<3, 3>(0, 0)));
+        aa.angle() *= 0.8;
+        velocity.block<3, 3>(0, 0) = aa.toRotationMatrix();
+        velocity.block<3, 1>(0, 3) = t;
 
-        sensor_msgs::msg::PointCloud2 out_msg;
-        pcl::toROSMsg(aligned_cloud, out_msg);
-        out_msg.header.frame_id = odom_frame_id_;
-        out_msg.header.stamp    = msg->header.stamp;
-        out_cloud_pub_->publish(out_msg);
+        previous_pose_ = current_pose_;
+        current_pose_  = current_pose_ * velocity;
+        normalizePose(current_pose_);
 
-        Eigen::Matrix4d delta_pose = last_keyframe_pose_.inverse() * current_pose_;
-        double delta_trans         = delta_pose.block<3, 1>(0, 3).norm();
-        double delta_rot           = Eigen::AngleAxisd(delta_pose.block<3, 3>(0, 0)).angle();
-        if (delta_trans > KF_MIN_TRANS || delta_rot > KF_MIN_ROT) {
-          typename pcl::PointCloud<PCL_POINT_TYPE>::Ptr cloud_ptr(new pcl::PointCloud<PCL_POINT_TYPE>(aligned_cloud));
-          recent_keyframes_.push_back(cloud_ptr);
+        pcl::transformPointCloud(*downsampled_cloud, *aligned_cloud, current_pose_.cast<float>());
+      }
+
+      normalizePose(current_pose_);
+      publish_tf(msg->header.stamp, current_pose_);
+
+      sensor_msgs::msg::PointCloud2 out_msg;
+      pcl::toROSMsg(*aligned_cloud, out_msg);
+      out_msg.header.frame_id = odom_frame_id_;
+      out_msg.header.stamp    = msg->header.stamp;
+      out_cloud_pub_->publish(out_msg);
+
+      Eigen::Matrix4d delta_pose = last_keyframe_pose_.inverse() * current_pose_;
+      normalizePose(delta_pose);
+      double delta_trans = delta_pose.block<3, 1>(0, 3).norm();
+      double delta_rot   = Eigen::AngleAxisd(Eigen::Quaterniond(delta_pose.block<3, 3>(0, 0))).angle();
+
+      if (delta_trans > KF_MIN_TRANS || delta_rot > KF_MIN_ROT) {
+        if (match_success) {
+          recent_keyframes_.push_back(aligned_cloud);
           if (recent_keyframes_.size() > LOCAL_MAP_WINDOW_SIZE) {
             recent_keyframes_.pop_front();
           }
+
           local_map_->clear();
           for (const auto& kf_cloud : recent_keyframes_) {
             *local_map_ += *kf_cloud;
           }
+
           typename pcl::PointCloud<PCL_POINT_TYPE>::Ptr filtered_map(new pcl::PointCloud<PCL_POINT_TYPE>);
           voxel_filter.setInputCloud(local_map_);
           voxel_filter.filter(*filtered_map);
           local_map_ = filtered_map;
-
-          last_keyframe_pose_ = current_pose_;
-          publish_keyframe_odom(msg->header.stamp, current_pose_);
         }
-      } else {
-        RCLCPP_WARN(this->get_logger(), "Scan matching failed. Using previous pose as current pose.");
-        current_pose_ = previous_pose_;
+
+        last_keyframe_pose_ = current_pose_;
+        publish_keyframe_odom(msg->header.stamp, current_pose_, match_success);
       }
     }
 
@@ -399,7 +439,8 @@ namespace simple_slam {
       tf_broadcaster_->sendTransform(t);
     }
 
-    void publish_keyframe_odom(const rclcpp::Time& stamp, const Eigen::Matrix4d& pose) {
+    // フラグを受け取り、Covariance[0]に成否状態を埋め込んでGTSAMにSOSを出す
+    void publish_keyframe_odom(const rclcpp::Time& stamp, const Eigen::Matrix4d& pose, bool is_valid) {
       nav_msgs::msg::Odometry odom_msg;
       odom_msg.header.stamp    = stamp;
       odom_msg.header.frame_id = odom_frame_id_;
@@ -415,6 +456,9 @@ namespace simple_slam {
       odom_msg.pose.pose.orientation.y = q.y();
       odom_msg.pose.pose.orientation.z = q.z();
       odom_msg.pose.pose.orientation.w = q.w();
+
+      // SOSシグナル: マッチング失敗時は分散を巨大(9999.0)にしてバックエンドに伝える
+      odom_msg.pose.covariance[0] = is_valid ? 0.0 : 9999.0;
 
       keyframe_odom_pub_->publish(odom_msg);
     }

@@ -95,7 +95,7 @@ namespace simple_slam {
       try {
         kf_id = std::stoi(odom_msg->child_frame_id);
       } catch (const std::exception& e) {
-        return; // 無効なIDの場合はスキップ
+        return;
       }
 
       Eigen::Matrix4d current_pose   = Eigen::Matrix4d::Identity();
@@ -116,7 +116,7 @@ namespace simple_slam {
       voxel_filter.filter(*downsampled_cloud);
 
       KeyFrame kf;
-      kf.id    = kf_id; // マスターIDをそのまま記録
+      kf.id    = kf_id;
       kf.pose  = current_pose;
       kf.cloud = downsampled_cloud;
       keyframes_.push_back(kf);
@@ -175,6 +175,10 @@ namespace simple_slam {
 
       Eigen::Matrix4d initial_guess = target_it->pose.inverse() * current_kf.pose;
 
+      // Z方向のドリフトが蓄積しているとGICPが点群を引き寄せられないため、
+      // 初期推定のZズレを強制的に0（同じ高さ）にしてからマッチングを開始する。
+      initial_guess(2, 3) = 0.0;
+
       pcl::PointCloud<pcl::PointXYZ> aligned_cloud;
       gicp.align(aligned_cloud, initial_guess.cast<float>());
 
@@ -182,7 +186,7 @@ namespace simple_slam {
         Eigen::Matrix4d relative_pose = gicp.getFinalTransformation().cast<double>();
 
         double z_diff = std::abs(relative_pose(2, 3));
-        if (z_diff > 1.0) {
+        if (z_diff > 2.5) {
           RCLCPP_WARN(this->get_logger(), "Rejected Loop Closure: Large Z diff (%f m)", z_diff);
           return;
         }

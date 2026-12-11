@@ -45,7 +45,7 @@ def generate_launch_description():
         package='rclcpp_components',
         # executable='component_container',
         executable='component_container_mt',
-        arguments=['--ros-args', '--log-level', 'DEBUG'],
+        # arguments=['--ros-args', '--log-level', 'DEBUG'],
         composable_node_descriptions=[
             #Scan Matcher
             ComposableNode(
@@ -55,7 +55,7 @@ def generate_launch_description():
                 parameters=[scan_matcher_param],
                 remappings=[
                     ('in_points', '/velodyne_points'),
-                    # ('in_scan', '/scan'),
+                    ('imu', '/imu_data_raw'),
                 ],
                 extra_arguments=[{"use_intra_process_comms": True}],
             ),
@@ -65,6 +65,9 @@ def generate_launch_description():
                 plugin='simple_slam::PoseGraphOptimizer',
                 name='pose_graph_optimizer',
                 parameters=[pose_graph_optimizer_param],
+                remappings=[
+                    ('imu', '/imu_data_raw'),
+                ],
                 extra_arguments=[{"use_intra_process_comms": True}],
             ),
             #Map Builder

@@ -82,18 +82,18 @@ namespace simple_slam {
         preint_params->gyroscopeCovariance     = gtsam::Matrix33::Identity() * std::pow(0.1, 2);
         preint_params->integrationCovariance   = gtsam::Matrix33::Identity() * std::pow(1e-4, 2);
 
-        // GLIMフォーマット: TUM形式 [x, y, z, qx, qy, qz, qw]
-        std::vector<double> ext    = param<std::vector<double>>("pose_graph_optimizer.T_lidar_imu", {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0});
-        gtsam::Pose3 body_P_sensor = gtsam::Pose3();
+        imu_acc_scale_ = param<double>("pose_graph_optimizer.imu_acc_scale", 1.0);
+
+        std::vector<double> ext = param<std::vector<double>>("pose_graph_optimizer.T_lidar_imu", {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0});
 
         if (ext.size() == 7) {
-          // GTSAMのQuaternionコンストラクタは (w, x, y, z) の順で受け取るためインデックスを調整
-          body_P_sensor = gtsam::Pose3(gtsam::Rot3::Quaternion(ext[6], ext[3], ext[4], ext[5]), gtsam::Point3(ext[0], ext[1], ext[2]));
+          body_P_sensor_ = gtsam::Pose3(gtsam::Rot3::Quaternion(ext[6], ext[3], ext[4], ext[5]), gtsam::Point3(ext[0], ext[1], ext[2]));
         } else {
           RCLCPP_WARN(this->get_logger(), "Invalid T_lidar_imu size (expected 7 for [x,y,z,qx,qy,qz,qw]). Using identity.");
+          body_P_sensor_ = gtsam::Pose3();
         }
 
-        preint_params->setBodyPSensor(body_P_sensor);
+        preint_params->setBodyPSensor(body_P_sensor_);
 
         prev_bias_         = gtsam::imuBias::ConstantBias();
         imu_preintegrated_ = std::make_shared<gtsam::PreintegratedImuMeasurements>(preint_params, prev_bias_);
@@ -119,6 +119,7 @@ namespace simple_slam {
 
   private:
     bool use_imu_;
+    double imu_acc_scale_;
     int ISAM2_UPDATE_NUM;
     std::unique_ptr<gtsam::ISAM2> isam2_;
     gtsam::NonlinearFactorGraph gtSAMgraph_;
@@ -129,6 +130,7 @@ namespace simple_slam {
     std::mutex mtx_;
     int last_kf_id_ = -1;
 
+    gtsam::Pose3 body_P_sensor_;
     gtsam::Pose3 last_pose_;
     gtsam::Vector3 prev_velocity_ = gtsam::Vector3::Zero();
     gtsam::imuBias::ConstantBias prev_bias_;
@@ -196,8 +198,34 @@ namespace simple_slam {
                                                                        msg->pose.pose.orientation.y, msg->pose.pose.orientation.z),
                                                gtsam::Point3(msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z));
 
+      // ScanMatcherからのSOSシグナル(Cov[0] > 100)をチェックし、失敗時はオドメトリ制約を極端に弱める
+      bool is_odom_valid = (msg->pose.covariance[0] < 100.0);
+      auto current_odom_noise =
+          is_odom_valid ? odom_noise_ : gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 10.0, 10.0, 10.0, 10.0, 10.0, 10.0).finished());
+
       if (last_kf_id_ == -1) {
         if (use_imu_) {
+          Eigen::Vector3d mean_acc(0.0, 0.0, 0.0);
+          int imu_count = 0;
+          for (const auto& imu_msg : imu_buffer_) {
+            mean_acc += Eigen::Vector3d(imu_msg->linear_acceleration.x * imu_acc_scale_, imu_msg->linear_acceleration.y * imu_acc_scale_,
+                                        imu_msg->linear_acceleration.z * imu_acc_scale_);
+            imu_count++;
+            if (imu_count >= 50) break;
+          }
+
+          if (imu_count > 0) {
+            mean_acc /= imu_count;
+            Eigen::Vector3d acc_body = body_P_sensor_.rotation() * mean_acc;
+
+            double roll  = std::atan2(acc_body.y(), acc_body.z());
+            double pitch = std::atan2(-acc_body.x(), std::sqrt(acc_body.y() * acc_body.y() + acc_body.z() * acc_body.z()));
+            double yaw   = current_pose.rotation().yaw();
+
+            current_pose = gtsam::Pose3(gtsam::Rot3::Ypr(yaw, pitch, roll), current_pose.translation());
+            RCLCPP_INFO(this->get_logger(), "Gravity Alignment Applied: Roll=%.3f, Pitch=%.3f", roll, pitch);
+          }
+
           while (!imu_buffer_.empty()) {
             double imu_time = imu_buffer_.front()->header.stamp.sec + imu_buffer_.front()->header.stamp.nanosec * 1e-9;
             if (imu_time <= current_odom_time) {
@@ -223,6 +251,8 @@ namespace simple_slam {
           imu_preintegrated_->resetIntegrationAndSetBias(prev_bias_);
         }
       } else {
+        bool imu_valid = false;
+
         if (use_imu_) {
           while (!imu_buffer_.empty()) {
             auto imu_msg    = imu_buffer_.front();
@@ -233,8 +263,16 @@ namespace simple_slam {
             }
 
             double dt = imu_time - last_imu_time_;
+
+            // IMU欠損による過大な積分（dt巨大化）を防止し、発散を避ける
+            if (dt > 0.5) {
+              RCLCPP_WARN(this->get_logger(), "Large IMU gap detected (%f s). Truncating to prevent explosion.", dt);
+              dt = 0.01;
+            }
+
             if (dt > 0.0) {
-              gtsam::Vector3 acc(imu_msg->linear_acceleration.x, imu_msg->linear_acceleration.y, imu_msg->linear_acceleration.z);
+              gtsam::Vector3 acc(imu_msg->linear_acceleration.x * imu_acc_scale_, imu_msg->linear_acceleration.y * imu_acc_scale_,
+                                 imu_msg->linear_acceleration.z * imu_acc_scale_);
               gtsam::Vector3 gyro(imu_msg->angular_velocity.x, imu_msg->angular_velocity.y, imu_msg->angular_velocity.z);
 
               imu_preintegrated_->integrateMeasurement(acc, gyro, dt);
@@ -243,18 +281,23 @@ namespace simple_slam {
             imu_buffer_.pop_front();
           }
 
-          if (imu_preintegrated_->deltaTij() <= 1e-4) {
-            RCLCPP_WARN(this->get_logger(), "No IMU data integrated between keyframes (dt = %f). Waiting for IMU...", imu_preintegrated_->deltaTij());
-            return;
+          if (imu_preintegrated_->deltaTij() > 1e-4) {
+            imu_valid = true;
+          } else {
+            // 次のフレームでdtが巨大にならないよう、欠損時は強制的に現在時刻に引き上げる
+            last_imu_time_ = current_odom_time;
           }
         }
 
         gtsam::Pose3 relative_pose = last_pose_.between(current_pose);
-        gtSAMgraph_.add(gtsam::BetweenFactor<gtsam::Pose3>(X(last_kf_id_), X(kf_id), relative_pose, odom_noise_));
+
+        // オドメトリ（ScanMatcher）が失敗している間は、ここで与えられる current_odom_noise は極めて弱い。
+        // つまり、この区間の軌跡は完全に下の ImuFactor に身を委ねることになる。
+        gtSAMgraph_.add(gtsam::BetweenFactor<gtsam::Pose3>(X(last_kf_id_), X(kf_id), relative_pose, current_odom_noise));
 
         gtsam::Pose3 optimized_prev_pose = currentEstimate_.at<gtsam::Pose3>(X(last_kf_id_));
 
-        if (use_imu_) {
+        if (imu_valid) {
           gtsam::ImuFactor imu_factor(X(last_kf_id_), V(last_kf_id_), X(kf_id), V(kf_id), B(last_kf_id_), *imu_preintegrated_);
           gtSAMgraph_.add(imu_factor);
 
@@ -270,6 +313,17 @@ namespace simple_slam {
         } else {
           gtsam::Pose3 initial_guess_pose = optimized_prev_pose * relative_pose;
           initialEstimate_.insert(X(kf_id), initial_guess_pose);
+
+          if (use_imu_) {
+            initialEstimate_.insert(V(kf_id), prev_velocity_);
+            initialEstimate_.insert(B(kf_id), prev_bias_);
+
+            // IMU欠損時も速度・バイアスが孤立しないように弱い相対制約で繋ぎ止める
+            auto zero_vel_noise = gtsam::noiseModel::Isotropic::Sigma(3, 0.1);
+            gtSAMgraph_.add(gtsam::BetweenFactor<gtsam::Vector3>(V(last_kf_id_), V(kf_id), gtsam::Vector3::Zero(), zero_vel_noise));
+            gtSAMgraph_.add(
+                gtsam::BetweenFactor<gtsam::imuBias::ConstantBias>(B(last_kf_id_), B(kf_id), gtsam::imuBias::ConstantBias(), bias_rw_noise_));
+          }
         }
       }
 
