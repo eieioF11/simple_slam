@@ -24,7 +24,3 @@ lio_odometry:
         acc_bias_rw: 0.005
         gyro_bias_rw: 0.0005
 
-pose_graph_optimizer:
-  ros__parameters:
-    pose_graph_optimizer:
-      use_imu: false # LIO側で密結合済みのため false にする

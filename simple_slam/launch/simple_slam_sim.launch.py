@@ -72,11 +72,6 @@ def generate_launch_description():
                 name='pose_graph_optimizer',
                 parameters=[pose_graph_optimizer_param],
                 extra_arguments=[{"use_intra_process_comms": True}],
-                remappings=[
-                    ('imu', '/livox/imu'),
-                    # ('imu', '/os_cloud_node/imu'),
-                    # ('imu', '/tugbot/imu'),
-                ],
             ),
             #Map Builder
             ComposableNode(
