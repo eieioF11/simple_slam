@@ -41,12 +41,12 @@ def generate_launch_description():
             #Scan Matcher
             ComposableNode(
                 package='lio_odometry',
-                plugin='simple_slam::LioOdometry',  # ※実際のクラス名に合わせて修正してください
+                plugin='simple_slam::LioOdometry',
                 name='lio_odometry',
                 parameters=[lio_odometry_param],
                 remappings=[
-                    ('in_points', '/livox/lidar'),
-                    ('imu', '/livox/imu'),
+                    ('in_points', '/velodyne_points'),
+                    ('imu', '/witmotion/imu'),
                 ],
                 extra_arguments=[{"use_intra_process_comms": True}],
             ),
@@ -72,13 +72,6 @@ def generate_launch_description():
                 plugin='simple_slam::LoopClosure',
                 name='loop_closure',
                 parameters=[loop_closure_param],
-                extra_arguments=[{"use_intra_process_comms": True}],
-            ),
-            #Iridescence Viewer
-            ComposableNode(
-                package='simple_slam',
-                plugin='simple_slam::IridescenceViewer',
-                name='iridescence_viewer',
                 extra_arguments=[{"use_intra_process_comms": True}],
             ),
         ],

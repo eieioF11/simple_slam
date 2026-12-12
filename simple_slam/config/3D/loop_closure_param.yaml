@@ -9,7 +9,7 @@
       gicp:
         max_iterations: 50 # [int] GICPの最大反復回数
       sgicp: #※ small_gicpのSGICPを使う場合
-        num_threads: 12 # [int] SGICPのスレッド数
+        num_threads: 4 # [int] SGICPのスレッド数
         correspondence_randomness: 20 # [int] SGICPの対応点ランダム性
         voxel_resolution: 0.5 # [double] SGICPのボクセル解像度 [m]
         registration_type: "VGICP" # [string] SGICPの登録タイプ ("VGICP" or "GICP")

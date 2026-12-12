@@ -40,7 +40,7 @@ def generate_launch_description():
             #Scan Matcher
             ComposableNode(
                 package='lio_odometry',
-                plugin='simple_slam::LioOdometry',  # ※実際のクラス名に合わせて修正してください
+                plugin='simple_slam::LioOdometry',
                 name='lio_odometry',
                 parameters=[lio_odometry_param],
                 remappings=[
