@@ -7,34 +7,24 @@ from launch_ros.actions import ComposableNodeContainer, SetParameter # ← 追�
 
 def generate_launch_description():
     pkg_share_dir = get_package_share_directory('simple_slam')
+    config_dir = os.path.join(pkg_share_dir, 'config', '3D')
     lio_odometry_param = os.path.join(
-        pkg_share_dir,
-        'config',
-        '3D_sim',
+        config_dir,
         'lio_odometry_param.yaml'
     )
 
     pose_graph_optimizer_param = os.path.join(
-        pkg_share_dir,
-        # get_package_share_directory('pose_graph_optimizer'),
-        'config',
-        '3D_sim',
+        config_dir,
         'pose_graph_optimizer_param.yaml'
     )
 
     map_builder_param = os.path.join(
-        pkg_share_dir,
-        # get_package_share_directory('map_builder'),
-        'config',
-        '3D_sim',
+        config_dir,
         'map_builder_param.yaml'
     )
 
     loop_closure_param = os.path.join(
-        pkg_share_dir,
-        # get_package_share_directory('loop_closure'),
-        'config',
-        '3D_sim',
+        config_dir,
         'loop_closure_param.yaml'
     )
 
@@ -54,8 +44,8 @@ def generate_launch_description():
                 name='lio_odometry',
                 parameters=[lio_odometry_param],
                 remappings=[
-                    ('in_points', '/livox/lidar'),
-                    ('imu', '/livox/imu'),
+                    ('in_points', '/velodyne_points'),
+                    ('imu', '/witmotion/imu'),
                 ],
                 extra_arguments=[{"use_intra_process_comms": True}],
             ),
