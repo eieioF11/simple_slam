@@ -43,7 +43,7 @@ namespace simple_slam {
   struct MapImageData {
     int width  = 0;
     int height = 0;
-    std::vector<uint8_t> pixels; // RGBAピクセルデータ
+    std::vector<uint8_t> pixels;
   };
 
   class IridescenceViewer : public rclcpp::Node {
@@ -57,10 +57,8 @@ namespace simple_slam {
       tf_buffer_   = std::make_unique<tf2_ros::Buffer>(this->get_clock());
       tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
 
-      // サービスクライアントの作成
       save_map_client_ = this->create_client<std_srvs::srv::Trigger>("save_map");
 
-      // Subscribers
       global_map_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
           "map_builder/global_map", rclcpp::QoS(1).transient_local(), std::bind(&IridescenceViewer::globalMapCallback, this, std::placeholders::_1));
 
@@ -73,7 +71,6 @@ namespace simple_slam {
       path_sub_ = this->create_subscription<nav_msgs::msg::Path>("optimized_path", rclcpp::QoS(10),
                                                                  std::bind(&IridescenceViewer::pathCallback, this, std::placeholders::_1));
 
-      // グリッドマップのサブスクライバー追加
       grid_map_sub_ = this->create_subscription<nav_msgs::msg::OccupancyGrid>(
           "map", rclcpp::QoS(1).transient_local(), std::bind(&IridescenceViewer::gridMapCallback, this, std::placeholders::_1));
 
@@ -108,13 +105,12 @@ namespace simple_slam {
 
     std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
     std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
-    rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr save_map_client_; // ★ サービスクライアント
+    rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr save_map_client_;
 
     MapImageData grid_image_data_;
     bool grid_image_updated_ = false;
     std::shared_ptr<glk::Texture> grid_texture_;
 
-    // Subscribers
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr global_map_sub_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr local_map_sub_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr current_cloud_sub_;
@@ -169,7 +165,6 @@ namespace simple_slam {
       current_cloud_updated_ = true;
     }
 
-    // グリッドマップを受信して占有セルを点群化する
     void gridMapCallback(const nav_msgs::msg::OccupancyGrid::ConstSharedPtr msg) {
       std::vector<Eigen::Vector3f> points;
       points.reserve(msg->data.size() / 10);
@@ -177,7 +172,7 @@ namespace simple_slam {
       MapImageData img_data;
       img_data.width  = msg->info.width;
       img_data.height = msg->info.height;
-      img_data.pixels.resize(msg->info.width * msg->info.height * 4); // RGBA (4bytes per pixel)
+      img_data.pixels.resize(msg->info.width * msg->info.height * 4);
 
       float res = msg->info.resolution;
       float ox  = msg->info.origin.position.x;
@@ -189,30 +184,23 @@ namespace simple_slam {
           int idx    = y * msg->info.width + x;
           int8_t val = msg->data[idx];
 
-          // --- 1. 3D点群用の処理 ---
           if (val > 50) {
             float px = ox + (x + 0.5f) * res;
             float py = oy + (y + 0.5f) * res;
             points.emplace_back(px, py, oz);
           }
 
-          // --- 2. 2D画像用の処理 ---
-          // ROSのマップは原点が左下ですが、画像は左上なのでY軸を反転させます
           int img_y   = (msg->info.height - 1 - y);
           int img_idx = (img_y * msg->info.width + x) * 4;
 
           uint8_t r, g, b, a = 255;
           if (val == -1) {
-            // 未知領域 (Unknown) = グレー
             r = g = b = 127;
           } else if (val == 0) {
-            // 自由空間 (Free) = 白
             r = g = b = 255;
           } else if (val == 100) {
-            // 障害物 (Obstacle) = 黒
             r = g = b = 0;
           } else {
-            // 中間の確率 (0〜100) = グラデーション
             uint8_t color = 255 - static_cast<uint8_t>((val * 255) / 100);
             r = g = b = color;
           }
@@ -225,9 +213,8 @@ namespace simple_slam {
       }
 
       std::lock_guard<std::mutex> lock(mtx_);
-      grid_points_      = std::move(points);
-      grid_map_updated_ = true;
-
+      grid_points_        = std::move(points);
+      grid_map_updated_   = true;
       grid_image_data_    = std::move(img_data);
       grid_image_updated_ = true;
     }
@@ -245,8 +232,6 @@ namespace simple_slam {
       float point_scale = 0.3f;
       viewer->register_ui_callback("ui_callback", [&]() {
         ImGui::DragFloat("Point Scale", &point_scale, 0.5f, 0.01f, 1.0f);
-
-        // マップ保存サービスコールのボタンを追加
         ImGui::Separator();
         if (ImGui::Button("Save Map to PCD")) {
           if (save_map_client_->service_is_ready()) {
@@ -270,10 +255,8 @@ namespace simple_slam {
 
         if (grid_texture_) {
           ImGui::Begin("2D Grid Map Image");
-          // ウィンドウ幅に合わせて画像をリサイズ表示
           float window_width = ImGui::GetWindowWidth() - 16.0f;
           float aspect_ratio = static_cast<float>(grid_texture_->size().y()) / grid_texture_->size().x();
-
           ImGui::Image(reinterpret_cast<void*>(static_cast<intptr_t>(grid_texture_->id())), ImVec2(window_width, window_width * aspect_ratio));
           ImGui::End();
         }
@@ -292,7 +275,7 @@ namespace simple_slam {
         std::vector<Eigen::Vector3f> render_global_points;
         std::vector<Eigen::Vector3f> render_local_points;
         std::vector<Eigen::Vector3f> render_current_points;
-        std::vector<Eigen::Vector3f> render_grid_points; // ★
+        std::vector<Eigen::Vector3f> render_grid_points;
         nav_msgs::msg::Path::SharedPtr render_path;
         MapImageData render_grid_image;
         bool do_grid_image_update = false;
@@ -330,35 +313,45 @@ namespace simple_slam {
           }
         }
 
+        // map -> odom のTFを取得して、odomフレーム基準の点群をmapフレーム基準に補正して描画する
+        Eigen::Matrix4f map_to_odom = Eigen::Matrix4f::Identity();
+        try {
+          geometry_msgs::msg::TransformStamped t = tf_buffer_->lookupTransform("map", "odom", tf2::TimePointZero);
+          map_to_odom                            = tf2::transformToEigen(t.transform).matrix().cast<float>();
+        } catch (const tf2::TransformException& ex) {
+        }
+
         if (do_global && !render_global_points.empty()) {
           auto buffer = std::make_shared<glk::PointCloudBuffer>(render_global_points);
           viewer->update_drawable("global_map", buffer, guik::Rainbow().set_point_scale(point_scale));
         }
 
         if (do_local && !render_local_points.empty()) {
+          for (auto& p : render_local_points) {
+            Eigen::Vector4f p4(p.x(), p.y(), p.z(), 1.0f);
+            p = (map_to_odom * p4).head<3>();
+          }
           auto buffer = std::make_shared<glk::PointCloudBuffer>(render_local_points);
           local_map_viewer->update_drawable("local_map", buffer, guik::FlatColor(0.1f, 0.4f, 1.0f, 1.0f).set_point_scale(point_scale));
         }
 
         if (do_current && !render_current_points.empty()) {
+          for (auto& p : render_current_points) {
+            Eigen::Vector4f p4(p.x(), p.y(), p.z(), 1.0f);
+            p = (map_to_odom * p4).head<3>();
+          }
           auto buffer = std::make_shared<glk::PointCloudBuffer>(render_current_points);
           viewer->update_drawable("current_cloud", buffer, guik::FlatColor(1.0f, 1.0f, 1.0f, 1.0f).set_point_scale(point_scale));
         }
 
-        // グリッドマップの描画（黒に近い濃いグレーで描画）
         if (do_grid_image_update && !render_grid_image.pixels.empty()) {
-          // テクスチャが未作成、またはマップサイズが変わった場合は再生成
           if (!grid_texture_ || grid_texture_->size().x() != render_grid_image.width || grid_texture_->size().y() != render_grid_image.height) {
             grid_texture_ = std::make_shared<glk::Texture>(Eigen::Vector2i(render_grid_image.width, render_grid_image.height), GL_RGBA, GL_RGBA,
                                                            GL_UNSIGNED_BYTE);
           }
-
-          // GPUにピクセルデータを転送
           glBindTexture(GL_TEXTURE_2D, grid_texture_->id());
-          // 拡大した時にドット絵のようにくっきり表示させる設定（ニアレストネイバー）
           glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
           glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-
           glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, render_grid_image.width, render_grid_image.height, GL_RGBA, GL_UNSIGNED_BYTE,
                           render_grid_image.pixels.data());
           glBindTexture(GL_TEXTURE_2D, 0);
@@ -367,7 +360,18 @@ namespace simple_slam {
         try {
           geometry_msgs::msg::TransformStamped transform_stamped = tf_buffer_->lookupTransform("map", "base_link", tf2::TimePointZero);
           Eigen::Matrix4f latest_pose                            = tf2::transformToEigen(transform_stamped.transform).matrix().cast<float>();
-          viewer->update_drawable("current_pose", glk::Primitives::coordinate_system(), guik::VertexColor().transform(latest_pose));
+          viewer->update_drawable("current_pose_map", glk::Primitives::coordinate_system(), guik::VertexColor().transform(latest_pose));
+        } catch (const tf2::TransformException& ex) {
+        }
+
+        try {
+          geometry_msgs::msg::TransformStamped transform_stamped_odom = tf_buffer_->lookupTransform("odom", "base_link", tf2::TimePointZero);
+          Eigen::Matrix4f odom_pose = tf2::transformToEigen(transform_stamped_odom.transform).matrix().cast<float>();
+          auto color_settings       = guik::VertexColor().set_color(1.0f, 1.0f, 1.0f, 0.5f).make_transparent();
+
+          // odom座標軸もmapに追従するように補正
+          viewer->update_drawable("current_pose_odom", glk::Primitives::coordinate_system(),
+                                  color_settings.transform(map_to_odom * odom_pose).scale(0.5f));
         } catch (const tf2::TransformException& ex) {
         }
 

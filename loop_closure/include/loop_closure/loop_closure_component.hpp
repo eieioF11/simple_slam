@@ -4,36 +4,34 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 
-// extention node
 #include "extension_node/extension_node.hpp"
 
-// Message Filters (同期用)
 #include <message_filters/subscriber.h>
 #include <message_filters/sync_policies/exact_time.h>
 #include <message_filters/synchronizer.h>
 
-// PCL
+#include <pcl/common/transforms.h>
 #include <pcl/filters/voxel_grid.h>
+#include <pcl/kdtree/kdtree_flann.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 #include <pcl/registration/gicp.h>
 #include <pcl/registration/icp.h>
 #include <pcl_conversions/pcl_conversions.h>
 
-// small GICP
 #define USE_SMALL_GICP
 #include <small_gicp/pcl/pcl_registration.hpp>
 
-// Eigen
 #include <Eigen/Dense>
 
+#include <algorithm>
+#include <cmath>
 #include <mutex>
 #include <string>
 #include <vector>
 
 namespace simple_slam {
 
-  // キーフレームのデータを保持する構造体
   struct KeyFrame {
     int id;
     Eigen::Matrix4d pose;
@@ -43,29 +41,24 @@ namespace simple_slam {
   class LoopClosure : public ext_rclcpp::ExtensionNode {
   public:
     LoopClosure(const rclcpp::NodeOptions& options = rclcpp::NodeOptions()) : ext_rclcpp::ExtensionNode("loop_closure", options) {
-
       RCLCPP_INFO(this->get_logger(), "Starting Loop Closure Node...");
 
-      search_radius_        = param<double>("loop_closure.search_radius", 3.0);
-      skip_recent_frames_   = param<int>("loop_closure.skip_recent_frames", 50);
-      fitness_score_thresh_ = param<double>("loop_closure.fitness_score_thresh", 0.3);
-      voxel_size_           = param<double>("loop_closure.voxel_size", 0.3);
-
+      search_radius_                  = param<double>("loop_closure.search_radius", 15.0);
+      skip_recent_frames_             = param<int>("loop_closure.skip_recent_frames", 50);
+      fitness_score_thresh_           = param<double>("loop_closure.fitness_score_thresh", 0.65);
+      voxel_size_                     = param<double>("loop_closure.voxel_size", 0.3);
       GICP_MAX_ITERATIONS             = param<int>("loop_closure.gicp.max_iterations", 50);
       SGICP_NUM_THREADS               = param<int>("loop_closure.sgicp.num_threads", 4);
       SGICP_CORRESPONDENCE_RANDOMNESS = param<int>("loop_closure.sgicp.correspondence_randomness", 20);
       SGICP_VOXEL_RESOLUTION          = param<double>("loop_closure.sgicp.voxel_resolution", 1.0);
-      SGICP_REGISTRATION_TYPE         = param<std::string>("loop_closure.sgicp.registration_type", "VGICP");
+      SGICP_REGISTRATION_TYPE         = param<std::string>("loop_closure.sgicp.registration_type", "GICP");
 
-      // Publisher (Pose Graph Optimizer へ送信する制約)
       loop_constraint_pub_ = this->create_publisher<nav_msgs::msg::Odometry>("loop_closure/constraint", rclcpp::QoS(10));
 
-      // Subscribers (OdometryとPointCloud2を同期して受信)
       odom_sub_.subscribe(this, "scan_matcher/keyframe_odom");
-      cloud_sub_.subscribe(this, "scan_matcher/local_map");
-      // cloud_sub_.subscribe(this, "scan_matcher/out_points");
+      cloud_sub_.subscribe(this, "scan_matcher/out_points");
 
-      sync_ = std::make_shared<message_filters::Synchronizer<SyncPolicy>>(SyncPolicy(10), odom_sub_, cloud_sub_);
+      sync_ = std::make_shared<message_filters::Synchronizer<SyncPolicy>>(SyncPolicy(50), odom_sub_, cloud_sub_);
       sync_->registerCallback(std::bind(&LoopClosure::syncCallback, this, std::placeholders::_1, std::placeholders::_2));
     }
 
@@ -74,7 +67,6 @@ namespace simple_slam {
     int skip_recent_frames_;
     double fitness_score_thresh_;
     double voxel_size_;
-
     int GICP_MAX_ITERATIONS;
     int SGICP_NUM_THREADS;
     int SGICP_CORRESPONDENCE_RANDOMNESS;
@@ -83,9 +75,9 @@ namespace simple_slam {
 
     std::vector<KeyFrame> keyframes_;
     std::mutex mtx_;
-    int current_id_ = 0;
 
-    // 同期用の型定義
+    int last_matched_current_id_ = -1;
+
     using SyncPolicy = message_filters::sync_policies::ExactTime<nav_msgs::msg::Odometry, sensor_msgs::msg::PointCloud2>;
     message_filters::Subscriber<nav_msgs::msg::Odometry> odom_sub_;
     message_filters::Subscriber<sensor_msgs::msg::PointCloud2> cloud_sub_;
@@ -94,10 +86,15 @@ namespace simple_slam {
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr loop_constraint_pub_;
 
     void syncCallback(const nav_msgs::msg::Odometry::ConstSharedPtr& odom_msg, const sensor_msgs::msg::PointCloud2::ConstSharedPtr& cloud_msg) {
-
       std::lock_guard<std::mutex> lock(mtx_);
 
-      // 1. データの変換
+      int kf_id = -1;
+      try {
+        kf_id = std::stoi(odom_msg->child_frame_id);
+      } catch (const std::exception& e) {
+        return;
+      }
+
       Eigen::Matrix4d current_pose   = Eigen::Matrix4d::Identity();
       current_pose.block<3, 3>(0, 0) = Eigen::Quaterniond(odom_msg->pose.pose.orientation.w, odom_msg->pose.pose.orientation.x,
                                                           odom_msg->pose.pose.orientation.y, odom_msg->pose.pose.orientation.z)
@@ -109,95 +106,147 @@ namespace simple_slam {
       pcl::PointCloud<pcl::PointXYZ>::Ptr current_cloud(new pcl::PointCloud<pcl::PointXYZ>);
       pcl::fromROSMsg(*cloud_msg, *current_cloud);
 
-      // ダウンサンプリングして保持（メモリと計算コストの削減）
       pcl::PointCloud<pcl::PointXYZ>::Ptr downsampled_cloud(new pcl::PointCloud<pcl::PointXYZ>);
       pcl::VoxelGrid<pcl::PointXYZ> voxel_filter;
       voxel_filter.setLeafSize(voxel_size_, voxel_size_, voxel_size_);
       voxel_filter.setInputCloud(current_cloud);
       voxel_filter.filter(*downsampled_cloud);
 
-      // キーフレームとして履歴に追加
       KeyFrame kf;
-      kf.id    = current_id_++;
+      kf.id    = kf_id;
       kf.pose  = current_pose;
       kf.cloud = downsampled_cloud;
       keyframes_.push_back(kf);
 
-      // ループ探索 (過去のキーフレームとの距離を比較)
-      if (keyframes_.size() < skip_recent_frames_ + 1) {
-        return; // 履歴が少ない場合はスキップ
+      if (keyframes_.size() < static_cast<size_t>(skip_recent_frames_ + 1)) {
+        return;
       }
 
-      int loop_candidate_id = -1;
-      double min_dist       = search_radius_;
-
+      int loop_candidate_id       = -1;
+      double min_dist             = search_radius_;
       Eigen::Vector3d current_pos = current_pose.block<3, 1>(0, 3);
 
-      // 直近のフレームは探索対象から外す
-      for (size_t i = 0; i < keyframes_.size() - skip_recent_frames_; ++i) {
+      for (size_t i = 0; i < keyframes_.size() - static_cast<size_t>(skip_recent_frames_); ++i) {
         Eigen::Vector3d past_pos = keyframes_[i].pose.block<3, 1>(0, 3);
-        double dist              = (current_pos - past_pos).norm();
+        double dist_2d           = (current_pos.head<2>() - past_pos.head<2>()).norm();
 
-        if (dist < min_dist) {
-          min_dist          = dist;
+        if (dist_2d < min_dist) {
+          min_dist          = dist_2d;
           loop_candidate_id = keyframes_[i].id;
         }
       }
 
-      // ループ候補が見つかった場合、ICPマッチングで検証
       if (loop_candidate_id != -1) {
         verifyLoopClosure(loop_candidate_id, kf, odom_msg->header.stamp);
       }
     }
 
     void verifyLoopClosure(int target_id, const KeyFrame& current_kf, const rclcpp::Time& stamp) {
+      if (last_matched_current_id_ != -1 && current_kf.id - last_matched_current_id_ < 20) {
+        return;
+      }
 
-      pcl::PointCloud<pcl::PointXYZ>::Ptr target_cloud = keyframes_[target_id].cloud;
-      pcl::PointCloud<pcl::PointXYZ>::Ptr source_cloud = current_kf.cloud;
+      auto target_it = std::find_if(keyframes_.begin(), keyframes_.end(), [target_id](const KeyFrame& k) { return k.id == target_id; });
+      if (target_it == keyframes_.end()) return;
+
+      int target_idx = std::distance(keyframes_.begin(), target_it);
+      int t_start    = std::max(0, target_idx - 5);
+      int t_end      = std::min(static_cast<int>(keyframes_.size()) - 1, target_idx + 5);
+
+      pcl::PointCloud<pcl::PointXYZ>::Ptr target_world(new pcl::PointCloud<pcl::PointXYZ>);
+      for (int i = t_start; i <= t_end; ++i) {
+        *target_world += *keyframes_[i].cloud;
+      }
+      pcl::PointCloud<pcl::PointXYZ>::Ptr target_cloud(new pcl::PointCloud<pcl::PointXYZ>);
+      pcl::transformPointCloud(*target_world, *target_cloud, target_it->pose.inverse().cast<float>());
+
+      int cur_idx = static_cast<int>(keyframes_.size()) - 1;
+      int s_start = std::max(0, cur_idx - 2);
+      pcl::PointCloud<pcl::PointXYZ>::Ptr source_world(new pcl::PointCloud<pcl::PointXYZ>);
+      for (int i = s_start; i <= cur_idx; ++i) {
+        *source_world += *keyframes_[i].cloud;
+      }
+      pcl::PointCloud<pcl::PointXYZ>::Ptr source_cloud(new pcl::PointCloud<pcl::PointXYZ>);
+      pcl::transformPointCloud(*source_world, *source_cloud, current_kf.pose.inverse().cast<float>());
+
+      Eigen::Matrix4d initial_guess   = Eigen::Matrix4d::Identity();
+      initial_guess.block<3, 3>(0, 0) = target_it->pose.block<3, 3>(0, 0).transpose() * current_kf.pose.block<3, 3>(0, 0);
+
+      pcl::PointCloud<pcl::PointXYZ> aligned_cloud;
+      Eigen::Matrix4d relative_pose = initial_guess;
+
 #ifdef USE_SMALL_GICP
-      // SGICPによる位置合わせ
-      small_gicp::RegistrationPCL<pcl::PointXYZ, pcl::PointXYZ> gicp;
-      gicp.setInputTarget(target_cloud);
-      gicp.setInputSource(source_cloud);
-      gicp.setMaximumIterations(GICP_MAX_ITERATIONS);
-      gicp.setNumThreads(SGICP_NUM_THREADS);
-      gicp.setCorrespondenceRandomness(SGICP_CORRESPONDENCE_RANDOMNESS);
-      gicp.setMaxCorrespondenceDistance(search_radius_ * 2.0);
-      gicp.setVoxelResolution(SGICP_VOXEL_RESOLUTION);
-      gicp.setRegistrationType(SGICP_REGISTRATION_TYPE);
+      small_gicp::RegistrationPCL<pcl::PointXYZ, pcl::PointXYZ> coarse;
+      coarse.setInputTarget(target_cloud);
+      coarse.setInputSource(source_cloud);
+      coarse.setMaximumIterations(GICP_MAX_ITERATIONS);
+      coarse.setNumThreads(SGICP_NUM_THREADS);
+      coarse.setCorrespondenceRandomness(SGICP_CORRESPONDENCE_RANDOMNESS);
+      coarse.setMaxCorrespondenceDistance(search_radius_);
+      coarse.setRegistrationType("GICP");
+      coarse.align(aligned_cloud, initial_guess.cast<float>());
+
+      small_gicp::RegistrationPCL<pcl::PointXYZ, pcl::PointXYZ> fine;
+      fine.setInputTarget(target_cloud);
+      fine.setInputSource(source_cloud);
+      fine.setMaximumIterations(GICP_MAX_ITERATIONS);
+      fine.setNumThreads(SGICP_NUM_THREADS);
+      fine.setCorrespondenceRandomness(SGICP_CORRESPONDENCE_RANDOMNESS);
+      fine.setMaxCorrespondenceDistance(2.0);
+      fine.setRegistrationType("GICP");
+      fine.align(aligned_cloud, coarse.getFinalTransformation());
+      relative_pose = fine.getFinalTransformation().cast<double>();
 #else
-      // GICPによる位置合わせ
       pcl::GeneralizedIterativeClosestPoint<pcl::PointXYZ, pcl::PointXYZ> gicp;
       gicp.setInputTarget(target_cloud);
       gicp.setInputSource(source_cloud);
       gicp.setMaximumIterations(GICP_MAX_ITERATIONS);
-      gicp.setMaxCorrespondenceDistance(search_radius_ * 2.0);
+      gicp.setMaxCorrespondenceDistance(search_radius_);
+      gicp.align(aligned_cloud, initial_guess.cast<float>());
+      relative_pose = gicp.getFinalTransformation().cast<double>();
 #endif
 
-      // ICPの初期値（Initial Guess）として、オドメトリ上の相対ポーズを与える
-      Eigen::Matrix4d initial_guess = keyframes_[target_id].pose.inverse() * current_kf.pose;
+      pcl::KdTreeFLANN<pcl::PointXYZ> kdtree;
+      kdtree.setInputCloud(target_cloud);
+      int inlier_count              = 0;
+      double sq_dist_sum            = 0.0;
+      const double inlier_thresh_sq = 1.0 * 1.0;
 
-      pcl::PointCloud<pcl::PointXYZ> aligned_cloud;
-      gicp.align(aligned_cloud, initial_guess.cast<float>());
-
-      if (gicp.hasConverged() && gicp.getFitnessScore() < fitness_score_thresh_) {
-
-        // 最適化された相対ポーズを取得
-        Eigen::Matrix4d relative_pose = gicp.getFinalTransformation().cast<double>();
-
-        RCLCPP_INFO(this->get_logger(), "Loop Closure Detected! %d -> %d (Score: %f)", current_kf.id, target_id, gicp.getFitnessScore());
-
-        publishLoopConstraint(target_id, relative_pose, stamp);
+      std::vector<int> idx(1);
+      std::vector<float> sq_dist(1);
+      for (const auto& pt : aligned_cloud.points) {
+        if (kdtree.nearestKSearch(pt, 1, idx, sq_dist) > 0 && sq_dist[0] < inlier_thresh_sq) {
+          inlier_count++;
+          sq_dist_sum += sq_dist[0];
+        }
       }
+
+      double inlier_ratio = aligned_cloud.empty() ? 0.0 : static_cast<double>(inlier_count) / aligned_cloud.size();
+      double inlier_rmse  = (inlier_count > 0) ? std::sqrt(sq_dist_sum / inlier_count) : 999.0;
+
+      if (inlier_ratio < 0.30 || inlier_rmse > fitness_score_thresh_) {
+        RCLCPP_INFO(this->get_logger(), "Loop %d -> %d rejected: rmse=%.3f (thresh=%.3f), inlier=%.2f", current_kf.id, target_id, inlier_rmse,
+                    fitness_score_thresh_, inlier_ratio);
+        return;
+      }
+
+      if (std::abs(relative_pose(2, 3)) > 3.0) {
+        RCLCPP_WARN(this->get_logger(), "Rejected Loop Closure: Large Z diff (%f m)", relative_pose(2, 3));
+        return;
+      }
+
+      RCLCPP_INFO(this->get_logger(), "Loop Closure Detected! %d -> %d (rmse=%.3f, inlier=%.2f)", current_kf.id, target_id, inlier_rmse,
+                  inlier_ratio);
+
+      publishLoopConstraint(target_id, current_kf.id, relative_pose, stamp);
+      last_matched_current_id_ = current_kf.id;
     }
 
-    void publishLoopConstraint(int target_id, const Eigen::Matrix4d& relative_pose, const rclcpp::Time& stamp) {
+    void publishLoopConstraint(int target_id, int current_id, const Eigen::Matrix4d& relative_pose, const rclcpp::Time& stamp) {
       nav_msgs::msg::Odometry constraint_msg;
-      constraint_msg.header.stamp = stamp;
-
-      // PGOノード側で読み取るため、frame_idにターゲットIDを文字列として仕込む
+      constraint_msg.header.stamp    = stamp;
       constraint_msg.header.frame_id = std::to_string(target_id);
-      constraint_msg.child_frame_id  = "loop_constraint";
+      constraint_msg.child_frame_id  = std::to_string(current_id);
 
       constraint_msg.pose.pose.position.x = relative_pose(0, 3);
       constraint_msg.pose.pose.position.y = relative_pose(1, 3);

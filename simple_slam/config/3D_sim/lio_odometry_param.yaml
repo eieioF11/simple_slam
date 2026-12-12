@@ -1,0 +1,26 @@
+lio_odometry:
+  ros__parameters:
+    lio:
+      odom_frame_id: "odom"
+      base_frame_id: "base_link"
+      voxel_size: 0.25
+      local_map_voxel_size: 0.25
+      max_correspondences: 400
+      num_threads: 4
+      opt_outer_iterations: 4
+      plane_fit_thresh: 0.15
+      enable_deskew: true
+      keyframe:
+        min_trans: 2.0    # 0.5m → 2.0m（時速20km走行でのキーフレーム過多を防止）
+        min_rot: 0.3
+
+      imu_acc_scale: 9.81
+      T_lidar_imu: [-0.011, -0.02329, 0.04412, 0.0, 0.0, 0.0, 1.0]
+
+      lidar_point_sigma: 0.02
+      imu:
+        acc_noise: 0.15
+        gyro_noise: 0.02
+        acc_bias_rw: 0.005
+        gyro_bias_rw: 0.0005
+

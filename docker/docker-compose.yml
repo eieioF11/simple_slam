@@ -1,0 +1,45 @@
+version: "2.3"
+services:
+
+  # bash
+  bash:
+    container_name: bash
+    image: ros:jazzy
+    network_mode: "host"
+    ipc: host
+    command: bash -c "bash"
+    working_dir: /root/
+    volumes:
+      - ./ros2_ws:/root/ros2_ws
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - /etc/localtime:/etc/localtime:ro
+      - /dev/input:/dev/input
+      - /dev/bus/usb/:/dev/bus/usb/:rw
+      - /tmp/.docker.xauth:/tmp/.docker.xauth:rw
+    environment:
+      - XAUTHORITY=/tmp/.docker.xauth
+      - DISPLAY={$DISPLAY}
+      - QT_X11_NO_MITSHM=1
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID}
+    privileged: true
+    stdin_open: true
+    tty: true
+
+  # build
+  colcon-build:
+    container_name: colcon-build
+    image: ros:jazzy
+    working_dir: /root/ros2_ws
+    command: bash -c "colcon build --symlink-install --parallel-workers 3 --cmake-args -DCMAKE_BUILD_TYPE=Release"
+    volumes:
+      - ./ros2_ws:/root/ros2_ws
+    tty: true
+
+  colcon-build-clean:
+    container_name: colcon-build
+    image: ros:jazzy
+    working_dir: /root/ros2_ws
+    command: bash -c "colcon build --symlink-install --parallel-workers 3 --cmake-clean-cache --cmake-args -DCMAKE_BUILD_TYPE=Release"
+    volumes:
+      - ./ros2_ws:/root/ros2_ws
+    tty: true
