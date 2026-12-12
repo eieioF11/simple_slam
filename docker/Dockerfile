@@ -51,7 +51,7 @@ RUN git clone -b 4.2.0 https://github.com/borglab/gtsam.git && \
 WORKDIR $ROS_WS/src
 
 # 4. 対象パッケージのクローン（サブモジュールを再帰的に取得）
-RUN git clone -b devel --recursive https://github.com/eieioF11/simple_slam.git && \
+RUN git clone --recursive https://github.com/eieioF11/simple_slam.git && \
     git clone -b jazzy --recursive https://github.com/eieioF11/ros2_common_tools.git
 
 WORKDIR $ROS_WS

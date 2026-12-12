@@ -1,12 +1,18 @@
 # simple_slam
 
-`simple_slam` is a ROS 2 package that performs tightly coupled LiDAR-inertial odometry, loop closure, pose graph optimization, map building, and 3D visualization.
+`simple_slam` is a ROS 2 package for LiDAR SLAM with loop closure, pose graph optimization, map building, and 3D visualization.
 
-The implementation is organized as a set of composable ROS 2 components. `simple_slam.launch.py` starts the complete component pipeline with Livox point-cloud and IMU topic remappings.
+The repository provides two implementations:
+
+- **v1**: scan-matching based SLAM using `scan_matcher` (ICP/NDT/GICP/Small GICP). It does not use LiDAR-inertial odometry or IMU data.
+- **v2**: tightly coupled LiDAR-inertial odometry using `lio_odometry` and GTSAM.
+
+Both implementations are organized as composable ROS 2 components. The launch file for v1 uses `simple_slam_v1.launch.py` or `simple_slam_2D_v1.launch.py`; v2 uses `simple_slam.launch.py`.
 
 ## Features
 
-- LiDAR-inertial odometry with GTSAM
+- 3D or 2D scan matching in v1
+- Tightly coupled LiDAR-inertial odometry with GTSAM in v2
 - Local and global point-cloud map generation
 - Loop-constraint detection and pose graph optimization
 - TF broadcasting for `odom` and `base_link`
@@ -18,6 +24,7 @@ The implementation is organized as a set of composable ROS 2 components. `simple
 ```text
 simple_slam/
 ├── simple_slam/             # Launch files, configuration, and the viewer component
+├── scan_matcher/            # v1 scan-matching based SLAM
 ├── lio_odometry/            # Tightly coupled LiDAR-inertial odometry
 ├── loop_closure/            # Loop-constraint detection
 ├── map_builder/             # Point-cloud and occupancy-grid map generation
@@ -44,7 +51,7 @@ The package uses the following ROS 2 dependencies:
 - `laser_geometry`
 - `pcl_conversions`
 
-It also depends on PCL, TBB, OpenMP, GTSAM, Eigen, Iridescence, spdlog, and the bundled `small_gicp` submodule.
+It also depends on PCL, TBB, OpenMP, Eigen, Iridescence, spdlog, and the bundled `small_gicp` submodule. GTSAM is required only by the v2 `lio_odometry` implementation.
 
 ### Ubuntu packages
 
@@ -66,7 +73,7 @@ sudo apt install -y \
 
 ### GTSAM
 
-This project uses GTSAM 4.2.0:
+The v2 implementation uses GTSAM 4.2.0:
 
 ```bash
 git clone https://github.com/borglab/gtsam.git
@@ -119,55 +126,86 @@ To build the repository packages explicitly, use:
 
 ```bash
 colcon build --symlink-install \
-  --packages-select small_gicp lio_odometry loop_closure \
+  --packages-select small_gicp scan_matcher lio_odometry loop_closure \
   map_builder pose_graph_optimizer simple_slam
 ```
 
 ## Run
 
-The launch files start the LiDAR-inertial odometry, pose graph optimizer, map builder, loop closure, and viewer components in a composable container.
+### v1: scan-matching SLAM
 
-For a live 3D setup:
+v1 uses `scan_matcher` and does not use `lio_odometry` or IMU data.
+
+For 3D point-cloud input:
+
+```bash
+ros2 launch simple_slam simple_slam_v1.launch.py
+```
+
+The 3D v1 launch remaps `in_points` to `/velodyne_points`.
+
+For 2D `LaserScan` input:
+
+```bash
+ros2 launch simple_slam simple_slam_2D_v1.launch.py
+```
+
+The 2D v1 launch remaps `in_scan` to `/scan`.
+
+Both v1 launch files start the scan matcher, pose graph optimizer, map builder, loop closure, and viewer components.
+
+### v2: LiDAR-inertial SLAM
+
+v2 uses tightly coupled LiDAR-inertial odometry and requires both point-cloud and IMU input.
 
 ```bash
 ros2 launch simple_slam simple_slam.launch.py
 ```
 
-The provided launch variants use the same component pipeline. Currently, `simple_slam.launch.py` and `simple_slam_no_viewer.launch.py` are equivalent and both start the viewer component. `simple_slam_sim.launch.py` enables `use_sim_time` and includes commented alternative sensor topic remappings:
+The v2 launch starts LiDAR-inertial odometry, pose graph optimization, map building, loop closure, and visualization:
 
 ```bash
-# Filename variant (currently equivalent to the standard launch)
+# Filename variant (currently equivalent to the standard v2 launch)
 ros2 launch simple_slam simple_slam_no_viewer.launch.py
 
-# Simulation/rosbag variant
+# Simulation/rosbag variant with use_sim_time enabled
 ros2 launch simple_slam simple_slam_sim.launch.py
 ```
 
-The default launch files remap the inputs to:
+The v2 launch files remap the inputs to:
 
 ```text
 Point cloud: /livox/lidar
 IMU:         /livox/imu
 ```
 
-When using another sensor, remap `in_points` and `imu`, or update the launch file.
+For v2, remap `in_points` and `imu` or update the launch file when using another sensor. v1 needs only `in_points` for 3D or `in_scan` for 2D.
 
 ## Configuration
 
 The YAML parameter files are under:
 
 ```text
+simple_slam/config/3D_v1/
+simple_slam/config/2D_v1/
 simple_slam/config/3D/
 simple_slam/config/3D_sim/
 ```
 
-Key settings include LiDAR/IMU extrinsics, frame names, voxel sizes, keyframe thresholds, and IMU noise parameters.
+v1 settings include the scan-matcher type, voxel and keyframe thresholds, and registration parameters. v2 settings add LiDAR/IMU extrinsics and IMU noise parameters.
 
 ## Runtime Topics
 
 Inputs:
 
 ```text
+# v1 3D
+in_points
+
+# v1 2D
+in_scan
+
+# v2
 in_points
 imu
 ```
