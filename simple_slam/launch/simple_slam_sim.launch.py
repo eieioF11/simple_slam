@@ -3,15 +3,15 @@ from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch_ros.actions import ComposableNodeContainer
 from launch_ros.descriptions import ComposableNode
+from launch_ros.actions import ComposableNodeContainer, SetParameter # ← 追加
 
 def generate_launch_description():
     pkg_share_dir = get_package_share_directory('simple_slam')
-    scan_matcher_param = os.path.join(
+    lio_odometry_param = os.path.join(
         pkg_share_dir,
-        # get_package_share_directory('scan_matcher'),
         'config',
         '3D_sim',
-        'scan_matcher_param.yaml'
+        'lio_odometry_param.yaml'
     )
 
     pose_graph_optimizer_param = os.path.join(
@@ -49,19 +49,19 @@ def generate_launch_description():
         composable_node_descriptions=[
             #Scan Matcher
             ComposableNode(
-                package='scan_matcher',
-                plugin='simple_slam::ScanMatcher',  # ※実際のクラス名に合わせて修正してください
-                name='scan_matcher',
-                parameters=[scan_matcher_param],
+                package='lio_odometry',
+                plugin='simple_slam::LioOdometry',  # ※実際のクラス名に合わせて修正してください
+                name='lio_odometry',
+                parameters=[lio_odometry_param],
                 remappings=[
-                    # ('in_points', '/livox/lidar'),
+                    ('in_points', '/livox/lidar'),
                     # ('in_points', '/livox/points'),
                     # ('in_points', '/os_cloud_node/points'),
-                    ('in_points', '/tugbot/points'),
+                    # ('in_points', '/tugbot/points'),
                     # ('in_scan', '/scan'),
-                    # ('imu', '/livox/imu'),
+                    ('imu', '/livox/imu'),
                     # ('imu', '/os_cloud_node/imu'),
-                    ('imu', '/tugbot/imu'),
+                    # ('imu', '/tugbot/imu'),
                 ],
                 extra_arguments=[{"use_intra_process_comms": True}],
             ),
@@ -73,9 +73,9 @@ def generate_launch_description():
                 parameters=[pose_graph_optimizer_param],
                 extra_arguments=[{"use_intra_process_comms": True}],
                 remappings=[
-                    # ('imu', '/livox/imu'),
+                    ('imu', '/livox/imu'),
                     # ('imu', '/os_cloud_node/imu'),
-                    ('imu', '/tugbot/imu'),
+                    # ('imu', '/tugbot/imu'),
                 ],
             ),
             #Map Builder
@@ -106,5 +106,6 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
+        SetParameter(name='use_sim_time', value=True),
         container
     ])

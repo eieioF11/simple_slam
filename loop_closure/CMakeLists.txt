@@ -60,7 +60,7 @@ target_compile_definitions(${PROJECT_NAME}_component PRIVATE ${PCL_DEFINITIONS})
 
 # install config
 install(
-  DIRECTORY config
+  DIRECTORY
   DESTINATION share/${PROJECT_NAME}/
 )
 

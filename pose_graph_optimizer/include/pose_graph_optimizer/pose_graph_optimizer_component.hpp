@@ -10,10 +10,8 @@
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 
-// extention node
 #include "extension_node/extension_node.hpp"
 
-// GTSAM
 #include <gtsam/geometry/Pose3.h>
 #include <gtsam/geometry/Rot3.h>
 #include <gtsam/inference/Symbol.h>
@@ -25,7 +23,6 @@
 #include <gtsam/slam/BetweenFactor.h>
 #include <gtsam/slam/PriorFactor.h>
 
-// Iridescence
 #include <glk/indexed_pointcloud_buffer.hpp>
 #include <glk/primitives/primitives.hpp>
 #include <guik/spdlog_sink.hpp>
@@ -39,9 +36,9 @@
 #include <mutex>
 #include <vector>
 
-using gtsam::symbol_shorthand::B; // IMU Bias (ConstantBias)
-using gtsam::symbol_shorthand::V; // Velocity (Vector3)
-using gtsam::symbol_shorthand::X; // Pose3
+using gtsam::symbol_shorthand::B;
+using gtsam::symbol_shorthand::V;
+using gtsam::symbol_shorthand::X;
 
 namespace simple_slam {
 
@@ -66,11 +63,8 @@ namespace simple_slam {
       isam2_                          = std::make_unique<gtsam::ISAM2>(parameters);
 
       prior_noise_ = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 1e-6, 1e-6, 1e-6, 1e-4, 1e-4, 1e-4).finished());
-      odom_noise_  = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 1e-2, 1e-2, 1e-2, 1e-3, 1e-3, 1e-3).finished());
-
-      auto base_loop_noise = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 1e-1, 1e-1, 1e-1, 5e-2, 5e-2, 5e-2).finished());
-      auto huber           = gtsam::noiseModel::mEstimator::Huber::Create(1.0);
-      loop_noise_          = gtsam::noiseModel::Robust::Create(huber, base_loop_noise);
+      odom_noise_  = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 2e-2, 2e-2, 2e-2, 5e-2, 5e-2, 1e-1).finished());
+      loop_noise_  = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 2e-2, 2e-2, 2e-2, 2e-2, 2e-2, 2e-2).finished());
 
       if (use_imu_) {
         prior_vel_noise_  = gtsam::noiseModel::Isotropic::Sigma(3, 1e-2);
@@ -198,7 +192,6 @@ namespace simple_slam {
                                                                        msg->pose.pose.orientation.y, msg->pose.pose.orientation.z),
                                                gtsam::Point3(msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z));
 
-      // ScanMatcherからのSOSシグナル(Cov[0] > 100)をチェックし、失敗時はオドメトリ制約を極端に弱める
       bool is_odom_valid = (msg->pose.covariance[0] < 100.0);
       auto current_odom_noise =
           is_odom_valid ? odom_noise_ : gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 10.0, 10.0, 10.0, 10.0, 10.0, 10.0).finished());
@@ -264,7 +257,6 @@ namespace simple_slam {
 
             double dt = imu_time - last_imu_time_;
 
-            // IMU欠損による過大な積分（dt巨大化）を防止し、発散を避ける
             if (dt > 0.5) {
               RCLCPP_WARN(this->get_logger(), "Large IMU gap detected (%f s). Truncating to prevent explosion.", dt);
               dt = 0.01;
@@ -284,15 +276,12 @@ namespace simple_slam {
           if (imu_preintegrated_->deltaTij() > 1e-4) {
             imu_valid = true;
           } else {
-            // 次のフレームでdtが巨大にならないよう、欠損時は強制的に現在時刻に引き上げる
             last_imu_time_ = current_odom_time;
           }
         }
 
         gtsam::Pose3 relative_pose = last_pose_.between(current_pose);
 
-        // オドメトリ（ScanMatcher）が失敗している間は、ここで与えられる current_odom_noise は極めて弱い。
-        // つまり、この区間の軌跡は完全に下の ImuFactor に身を委ねることになる。
         gtSAMgraph_.add(gtsam::BetweenFactor<gtsam::Pose3>(X(last_kf_id_), X(kf_id), relative_pose, current_odom_noise));
 
         gtsam::Pose3 optimized_prev_pose = currentEstimate_.at<gtsam::Pose3>(X(last_kf_id_));
@@ -318,7 +307,6 @@ namespace simple_slam {
             initialEstimate_.insert(V(kf_id), prev_velocity_);
             initialEstimate_.insert(B(kf_id), prev_bias_);
 
-            // IMU欠損時も速度・バイアスが孤立しないように弱い相対制約で繋ぎ止める
             auto zero_vel_noise = gtsam::noiseModel::Isotropic::Sigma(3, 0.1);
             gtSAMgraph_.add(gtsam::BetweenFactor<gtsam::Vector3>(V(last_kf_id_), V(kf_id), gtsam::Vector3::Zero(), zero_vel_noise));
             gtSAMgraph_.add(

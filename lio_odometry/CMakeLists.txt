@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.8)
-project(scan_matcher)
+project(lio_odometry)
 
 add_compile_options(-O3)
 
@@ -30,6 +30,7 @@ if(NOT TARGET spdlog)
   # Stand-alone build
   find_package(spdlog REQUIRED)
 endif()
+find_package(GTSAM REQUIRED)
 ament_auto_find_build_dependencies()
 
 # create component
@@ -43,7 +44,7 @@ target_include_directories(${PROJECT_NAME}_component PRIVATE
 )
 
 rclcpp_components_register_node(${PROJECT_NAME}_component
-  PLUGIN      "simple_slam::ScanMatcher"
+  PLUGIN      "simple_slam::LioOdometry"
   EXECUTABLE  ${PROJECT_NAME}
 )
 target_link_libraries(${PROJECT_NAME}_component
@@ -52,12 +53,13 @@ target_link_libraries(${PROJECT_NAME}_component
   spdlog::spdlog_header_only
   ${PCL_LIBRARIES}
   small_gicp::small_gicp
+  gtsam
 )
 target_compile_definitions(${PROJECT_NAME}_component PRIVATE ${PCL_DEFINITIONS})
 
 # install config
 install(
-  DIRECTORY config launch
+  DIRECTORY
   DESTINATION share/${PROJECT_NAME}/
 )
 

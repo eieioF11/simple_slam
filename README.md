@@ -105,6 +105,45 @@ Launch the 2D mode variant:
 ros2 launch simple_slam simple_slam_2D.launch.py
 ```
 
+## Docker
+
+The included image uses the ROS 2 Jazzy `ros-base` image and supports the
+native architecture of Docker, including `linux/arm64` when the ROS base image
+and dependencies are available for that platform.
+
+Build and open a shell:
+
+```bash
+cd ~/ros2_ws/src/simple_slam
+docker compose build
+docker compose run --rm slam
+```
+
+Run the 2D launch file while sharing ROS 2 discovery with the host:
+
+```bash
+docker compose run --rm slam ros2 launch simple_slam simple_slam_2D.launch.py
+```
+
+To build an ARM64 image locally, use Buildx:
+
+```bash
+docker buildx build \
+  --platform linux/arm64 \
+  -t simple-slam:jazzy \
+  --load .
+```
+
+To publish one tag containing both architectures, replace `--load` with
+`--push` and use an image name in your registry:
+
+```bash
+docker buildx build \
+  --platform linux/amd64,linux/arm64 \
+  -t <registry>/simple-slam:jazzy \
+  --push .
+```
+
 ## Notes
 
 - The package uses C++17 and is built with CMake through ament.
