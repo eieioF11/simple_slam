@@ -78,7 +78,7 @@ The v2 implementation uses GTSAM 4.2.0:
 ```bash
 git clone https://github.com/borglab/gtsam.git
 cd gtsam
-git checkout 4.2.0
+git checkout 4.3a0
 
 cmake -S . -B build \
   -DGTSAM_BUILD_EXAMPLES_ALWAYS=OFF \
