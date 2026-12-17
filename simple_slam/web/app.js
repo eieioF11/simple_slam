@@ -40,6 +40,14 @@
       },
     },
     {
+      id: "btn-clear-viewer",
+      label: () => "Clear",
+      onClick: () => {
+        clearViewerDisplay();
+        sendServerAction("viewer_reset", {});
+      },
+    },
+    {
       id: "btn-controls",
       label: () => "Controls",
       isActive: () => !document.getElementById("controls-panel").classList.contains("hidden"),
@@ -109,6 +117,19 @@
     logFilterLevel: "ALL",
     logSearch: "",
     serverActions: [],
+    system: {
+      launchFiles: [],
+      launchSig: null,
+      launchDirInitialized: false,
+      slam: { running: false, launch_file: "", uptime_sec: 0 },
+      rosbag: { recording: false, default_dir: "~/rosbag", dir: "~/rosbag", output_path: "", duration_sec: 0, topic_count: 0 },
+      topics: [],
+      topicSig: null,
+      selectedTopics: new Set(),
+      knownTopics: new Set(),
+      topicSearch: "",
+      dirInitialized: false,
+    },
   };
 
   // =========================================================================
@@ -431,6 +452,15 @@
       this.cam.yaw = -Math.PI * 0.75;
       this.cam.pitch = state.cameraMode === "topdown" ? Math.PI * 0.495 : 0.65;
       this.cam.distance = this.mode === "local" ? 18 : 35;
+    }
+
+    clearAll() {
+      const empty = new Float32Array(0);
+      this.uploadFloat32("global", empty, 0);
+      this.uploadFloat32("local", empty, 0);
+      this.uploadFloat32("current", empty, 0);
+      this.uploadFloat32("path", empty, 0);
+      this.buffers.quad.hasData = false;
     }
 
     resize() {
@@ -778,6 +808,17 @@
       this.offsetY = (this.canvas.height - this.meta.height * this.scale) * 0.5;
     }
 
+    clear() {
+      this.meta = null;
+      this.initializedView = false;
+      this.offscreen.width = 1;
+      this.offscreen.height = 1;
+      this.offCtx.clearRect(0, 0, 1, 1);
+      this.ctx.fillStyle = "#161b24";
+      this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+      document.getElementById("grid-info").textContent = "Waiting for /map OccupancyGrid...";
+    }
+
     worldToCanvas(wx, wy) {
       const gx = (wx - this.meta.originX) / this.meta.resolution;
       const gy = this.meta.height - (wy - this.meta.originY) / this.meta.resolution;
@@ -982,7 +1023,8 @@
   }
 
   function buildServerActionButtons(actions) {
-    state.serverActions = actions || [];
+    // group === "system" は専用の上部タブコントロール (SLAM / Rosbag / Shutdown) で扱う
+    state.serverActions = (actions || []).filter((a) => a.group !== "system");
     const box = document.getElementById("server-actions");
     box.innerHTML = "";
     for (const act of state.serverActions) {
@@ -1178,7 +1220,8 @@
       showToast("Not connected to server.", "error");
       return;
     }
-    ws.send(JSON.stringify({ type: "action", id, payload }));
+    // Flatten payload alongside type & id so C++ JSON field extractors read them cleanly
+    ws.send(JSON.stringify(Object.assign({ type: "action", id }, payload)));
   }
 
   function handleBinaryFrame(buf) {
@@ -1262,6 +1305,12 @@
       case "actions":
         buildServerActionButtons(msg.actions);
         break;
+      case "system_state":
+        handleSystemState(msg);
+        break;
+      case "viewer_reset":
+        clearViewerDisplay();
+        break;
       case "pose":
         state.hasPose = Boolean(msg.has_pose);
         state.hasOdom = Boolean(msg.has_odom);
@@ -1294,11 +1343,437 @@
       case "action_result": {
         const btn = document.querySelector(`[data-action-id="${msg.id}"]`);
         if (btn) btn.disabled = false;
+        if (msg.id === "slam_start" || msg.id === "slam_stop") {
+          updateSlamUi();
+        } else if (msg.id === "rosbag_start" || msg.id === "rosbag_stop") {
+          updateRosbagUi();
+        } else if (msg.id === "system_shutdown") {
+          document.getElementById("btn-shutdown-confirm").disabled = false;
+          if (msg.success) closeShutdownModal();
+        }
+        // Refresh actions don't need noisy toasts unless explicitly triggered or failed
+        if (msg.id === "refresh_topics" && msg.success) {
+          break;
+        }
+        if (msg.id === "refresh_launch_files" && msg.success && !state.system.showLaunchToast) {
+          break;
+        }
+        state.system.showLaunchToast = false;
+        if (!msg.success && msg.message && msg.message.startsWith("Unknown action:")) {
+          showToast(msg.message + " (web_viewer を再ビルド・再起動してください)", "error");
+          break;
+        }
         showToast(msg.message || (msg.success ? "Action succeeded" : "Action failed"), msg.success ? "success" : "error");
         break;
       }
     }
   }
+
+  function clearViewerDisplay() {
+    globalScene.clearAll();
+    localScene.clearAll();
+    grid2d.clear();
+
+    state.hasPose = false;
+    state.hasOdom = false;
+    state.mapPose = identityMat4();
+    state.odomPose = identityMat4();
+    state.robotPos = [0, 0, 0];
+    state.robotYaw = 0;
+    state.tfSource = "waiting...";
+    state.counts = { global: 0, local: 0, current: 0, path: 0 };
+    state.pathData = null;
+    state.gridMeta = null;
+
+    globalScene.resetCamera([0, 0, 0]);
+    localScene.resetCamera([0, 0, 0]);
+    clearLogs();
+    updateTelemetryHud();
+  }
+
+  // =========================================================================
+  // 8.5 SLAM Launcher, Rosbag Recorder & Shutdown Confirmation UI
+  // =========================================================================
+  function formatDuration(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const mm = String(Math.floor(s / 60)).padStart(2, "0");
+    const ss = String(s % 60).padStart(2, "0");
+    return `${mm}:${ss}`;
+  }
+
+  function isHeavyTopic(name, type) {
+    const n = (name || "").toLowerCase();
+    const t = (type || "").toLowerCase();
+    if (n === "/map" || n.endsWith("/map")) return true;
+    if (n.includes("global_map") || n.includes("local_map")) return true;
+    if (n.includes("optimized_path") || n.includes("marker")) return true;
+    if (n === "/rosout" || n === "/parameter_events") return true;
+    if (t.includes("occupancygrid") || t.includes("markerarray")) return true;
+    return false;
+  }
+
+  function togglePopover(popoverId, btnId, onOpen) {
+    const pop = document.getElementById(popoverId);
+    const willOpen = pop.classList.contains("hidden");
+    closeAllPopovers();
+    if (willOpen) {
+      pop.classList.remove("hidden");
+      document.getElementById(btnId).classList.add("active");
+      if (onOpen) onOpen();
+    }
+  }
+
+  function closeAllPopovers() {
+    document.querySelectorAll(".top-popover").forEach((el) => el.classList.add("hidden"));
+    document.getElementById("btn-slam-panel").classList.remove("active");
+    document.getElementById("btn-rosbag-panel").classList.remove("active");
+  }
+
+  function handleSystemState(msg) {
+    // 0. Launch directory display
+    if (!state.system.launchDirInitialized && typeof msg.launch_dir === "string") {
+      const savedLaunchDir = localStorage.getItem("simple_slam_launch_dir");
+      const dirInput = document.getElementById("slam-launch-dir-input");
+      if (savedLaunchDir) {
+        dirInput.value = savedLaunchDir;
+        sendServerAction("refresh_launch_files", { launch_dir: savedLaunchDir });
+      } else {
+        dirInput.value = msg.launch_dir || "";
+      }
+      state.system.launchDirInitialized = true;
+    }
+
+    // 1. Launch files (rebuild dropdown only when list changes)
+    const files = Array.isArray(msg.launch_files) ? msg.launch_files : [];
+    const launchSig = files.map((f) => f.name).join("|");
+    if (launchSig !== state.system.launchSig) {
+      state.system.launchFiles = files;
+      state.system.launchSig = launchSig;
+      renderLaunchDropdown();
+    }
+
+    // 2. SLAM status
+    if (msg.slam) {
+      state.system.slam = msg.slam;
+    }
+    updateSlamUi();
+
+    // 3. Rosbag status
+    if (msg.rosbag) {
+      state.system.rosbag = msg.rosbag;
+      if (!state.system.dirInitialized) {
+        const savedDir = localStorage.getItem("simple_slam_rosbag_dir");
+        document.getElementById("bag-dir-input").value = savedDir || msg.rosbag.default_dir || "~/rosbag";
+        state.system.dirInitialized = true;
+      }
+    }
+
+    // 4. Active ROS 2 Topics
+    const topics = Array.isArray(msg.topics) ? msg.topics : [];
+    const topicSig = topics.map((t) => `${t.name}:${t.type}`).join("|");
+    if (topicSig !== state.system.topicSig) {
+      state.system.topics = topics;
+      state.system.topicSig = topicSig;
+      for (const t of topics) {
+        if (!state.system.knownTopics.has(t.name)) {
+          state.system.knownTopics.add(t.name);
+          if (!isHeavyTopic(t.name, t.type)) {
+            state.system.selectedTopics.add(t.name);
+          }
+        }
+      }
+      renderTopicList();
+    }
+    updateRosbagUi();
+  }
+
+  function renderLaunchDropdown() {
+    const sel = document.getElementById("slam-launch-select");
+    const prev = sel.value || localStorage.getItem("simple_slam_launch_file") || "";
+    sel.innerHTML = "";
+    if (state.system.launchFiles.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "(No launch files found)";
+      sel.appendChild(opt);
+      return;
+    }
+    let matchedPrev = false;
+    for (const f of state.system.launchFiles) {
+      const opt = document.createElement("option");
+      opt.value = f.name;
+      opt.textContent = f.name;
+      if (f.name === prev) matchedPrev = true;
+      sel.appendChild(opt);
+    }
+    if (matchedPrev) {
+      sel.value = prev;
+    } else {
+      const preferred = state.system.launchFiles.find((f) => f.name.includes("no_viewer"));
+      if (preferred) sel.value = preferred.name;
+    }
+  }
+
+  function updateSlamUi() {
+    const slam = state.system.slam;
+    const dotTop = document.getElementById("dot-slam");
+    const dotBan = document.getElementById("dot-slam-banner");
+    const lblTop = document.getElementById("label-slam-btn");
+    const txtBan = document.getElementById("slam-status-text");
+    const btnStart = document.getElementById("btn-slam-start");
+    const btnStop = document.getElementById("btn-slam-stop");
+    const sel = document.getElementById("slam-launch-select");
+
+    dotTop.className = "mini-dot" + (slam.running ? " running" : "");
+    dotBan.className = "mini-dot" + (slam.running ? " running" : "");
+    lblTop.textContent = slam.running ? `SLAM (${formatDuration(slam.uptime_sec)})` : "SLAM";
+    txtBan.textContent = slam.running ? `RUNNING: ${slam.launch_file} (${formatDuration(slam.uptime_sec)})` : "IDLE";
+
+    btnStart.disabled = slam.running || state.system.launchFiles.length === 0;
+    btnStop.disabled = !slam.running;
+    sel.disabled = slam.running;
+  }
+
+  function renderTopicList() {
+    const box = document.getElementById("bag-topic-list");
+    const q = state.system.topicSearch;
+    const topics = state.system.topics;
+    box.innerHTML = "";
+
+    let visibleCount = 0;
+    const frag = document.createDocumentFragment();
+    for (const t of topics) {
+      if (q && !t.name.toLowerCase().includes(q) && !t.type.toLowerCase().includes(q)) continue;
+      visibleCount++;
+      const heavy = isHeavyTopic(t.name, t.type);
+      const row = document.createElement("label");
+      row.className = "topic-item";
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = state.system.selectedTopics.has(t.name);
+      cb.disabled = state.system.rosbag.recording;
+      cb.addEventListener("change", () => {
+        if (cb.checked) state.system.selectedTopics.add(t.name);
+        else state.system.selectedTopics.delete(t.name);
+        updateTopicCountBadge();
+      });
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "topic-name";
+      nameEl.textContent = t.name;
+      nameEl.title = t.name;
+
+      const typeEl = document.createElement("span");
+      typeEl.className = "topic-type";
+      typeEl.textContent = (t.type || "").split("/").pop() || "";
+      typeEl.title = t.type || "";
+
+      row.appendChild(cb);
+      row.appendChild(nameEl);
+      if (heavy) {
+        const tag = document.createElement("span");
+        tag.className = "topic-heavy-tag";
+        tag.textContent = "heavy";
+        row.appendChild(tag);
+      }
+      row.appendChild(typeEl);
+      frag.appendChild(row);
+    }
+
+    if (visibleCount === 0) {
+      const empty = document.createElement("div");
+      empty.className = "topic-empty";
+      empty.textContent = topics.length === 0 ? "No active ROS 2 topics found." : "No topics match filter.";
+      box.appendChild(empty);
+    } else {
+      box.appendChild(frag);
+    }
+    updateTopicCountBadge();
+  }
+
+  function updateTopicCountBadge() {
+    const activeNames = new Set(state.system.topics.map((t) => t.name));
+    let selectedActive = 0;
+    for (const n of state.system.selectedTopics) {
+      if (activeNames.has(n)) selectedActive++;
+    }
+    document.getElementById("bag-topic-count").textContent = `${selectedActive} / ${state.system.topics.length}`;
+  }
+
+  function updateRosbagUi() {
+    const bag = state.system.rosbag;
+    const dotTop = document.getElementById("dot-rosbag");
+    const dotBan = document.getElementById("dot-bag-banner");
+    const lblTop = document.getElementById("label-rosbag-btn");
+    const txtBan = document.getElementById("bag-status-text");
+    const btnStart = document.getElementById("btn-bag-start");
+    const btnStop = document.getElementById("btn-bag-stop");
+    const dirInput = document.getElementById("bag-dir-input");
+    const nameInput = document.getElementById("bag-name-input");
+
+    dotTop.className = "mini-dot" + (bag.recording ? " recording" : "");
+    dotBan.className = "mini-dot" + (bag.recording ? " recording" : "");
+    lblTop.textContent = bag.recording ? `REC ${formatDuration(bag.duration_sec)}` : "Rosbag";
+    txtBan.textContent = bag.recording
+      ? `RECORDING (${formatDuration(bag.duration_sec)}) -> ${bag.output_path}`
+      : `IDLE (save to: ${dirInput.value || bag.default_dir || "~/rosbag"})`;
+
+    btnStart.disabled = bag.recording;
+    btnStop.disabled = !bag.recording;
+    dirInput.disabled = bag.recording;
+    nameInput.disabled = bag.recording;
+    document.querySelectorAll("#bag-topic-list input[type='checkbox']").forEach((cb) => {
+      cb.disabled = bag.recording;
+    });
+  }
+
+  function openShutdownModal() {
+    closeAllPopovers();
+    const lines = [];
+    lines.push(`SLAM: ${state.system.slam.running ? "RUNNING (" + state.system.slam.launch_file + ")" : "IDLE"}`);
+    lines.push(`Rosbag: ${state.system.rosbag.recording ? "RECORDING (" + formatDuration(state.system.rosbag.duration_sec) + ")" : "IDLE"}`);
+    document.getElementById("shutdown-active-info").textContent = lines.join("\n");
+    document.getElementById("shutdown-active-info").style.whiteSpace = "pre-line";
+    document.getElementById("btn-shutdown-confirm").disabled = false;
+    document.getElementById("modal-shutdown").classList.remove("hidden");
+  }
+
+  function closeShutdownModal() {
+    document.getElementById("modal-shutdown").classList.add("hidden");
+  }
+
+  // Bind Top Popover & Modal Events
+  document.getElementById("btn-slam-panel").addEventListener("click", (e) => {
+    e.stopPropagation();
+    togglePopover("popover-slam", "btn-slam-panel", () => sendServerAction("refresh_launch_files"));
+  });
+
+  document.getElementById("btn-rosbag-panel").addEventListener("click", (e) => {
+    e.stopPropagation();
+    togglePopover("popover-rosbag", "btn-rosbag-panel", () => sendServerAction("refresh_topics"));
+  });
+
+  document.querySelectorAll("[data-close-popover]").forEach((btn) => {
+    btn.addEventListener("click", closeAllPopovers);
+  });
+
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".top-popover") && !e.target.closest("#system-actions")) {
+      closeAllPopovers();
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeAllPopovers();
+      closeShutdownModal();
+    }
+  });
+
+  // SLAM Launch actions
+  document.getElementById("slam-launch-select").addEventListener("change", (e) => {
+    localStorage.setItem("simple_slam_launch_file", e.target.value);
+  });
+
+  function applyLaunchDir() {
+    const dir = (document.getElementById("slam-launch-dir-input").value || "").trim();
+    if (dir) {
+      localStorage.setItem("simple_slam_launch_dir", dir);
+    } else {
+      localStorage.removeItem("simple_slam_launch_dir");
+    }
+    state.system.showLaunchToast = true;
+    sendServerAction("refresh_launch_files", { launch_dir: dir });
+  }
+
+  document.getElementById("btn-apply-launch-dir").addEventListener("click", applyLaunchDir);
+  document.getElementById("slam-launch-dir-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") applyLaunchDir();
+  });
+
+  document.getElementById("btn-refresh-launch").addEventListener("click", applyLaunchDir);
+
+  document.getElementById("btn-slam-start").addEventListener("click", () => {
+    const file = document.getElementById("slam-launch-select").value;
+    if (!file) {
+      showToast("Select a launch file first.", "error");
+      return;
+    }
+    localStorage.setItem("simple_slam_launch_file", file);
+    document.getElementById("btn-slam-start").disabled = true;
+    sendServerAction("slam_start", { launch_file: file });
+  });
+
+  document.getElementById("btn-slam-stop").addEventListener("click", () => {
+    document.getElementById("btn-slam-stop").disabled = true;
+    sendServerAction("slam_stop");
+  });
+
+  // Rosbag actions
+  document.getElementById("bag-dir-input").addEventListener("input", (e) => {
+    localStorage.setItem("simple_slam_rosbag_dir", e.target.value);
+    updateRosbagUi();
+  });
+
+  document.getElementById("bag-topic-search").addEventListener("input", (e) => {
+    state.system.topicSearch = e.target.value.toLowerCase();
+    renderTopicList();
+  });
+
+  document.getElementById("btn-topics-exclude-heavy").addEventListener("click", () => {
+    state.system.selectedTopics.clear();
+    for (const t of state.system.topics) {
+      if (!isHeavyTopic(t.name, t.type)) state.system.selectedTopics.add(t.name);
+    }
+    renderTopicList();
+  });
+
+  document.getElementById("btn-topics-all").addEventListener("click", () => {
+    state.system.selectedTopics.clear();
+    for (const t of state.system.topics) state.system.selectedTopics.add(t.name);
+    renderTopicList();
+  });
+
+  document.getElementById("btn-topics-none").addEventListener("click", () => {
+    state.system.selectedTopics.clear();
+    renderTopicList();
+  });
+
+  document.getElementById("btn-topics-refresh").addEventListener("click", () => {
+    sendServerAction("refresh_topics");
+  });
+
+  document.getElementById("btn-bag-start").addEventListener("click", () => {
+    const dir = (document.getElementById("bag-dir-input").value || "~/rosbag").trim();
+    const bagName = (document.getElementById("bag-name-input").value || "").trim();
+    const activeSet = new Set(state.system.topics.map((t) => t.name));
+    const topics = Array.from(state.system.selectedTopics).filter((t) => activeSet.has(t));
+    if (topics.length === 0) {
+      showToast("記録するトピックを1つ以上選択してください。", "error");
+      return;
+    }
+    localStorage.setItem("simple_slam_rosbag_dir", dir);
+    document.getElementById("btn-bag-start").disabled = true;
+    sendServerAction("rosbag_start", { dir, bag_name: bagName, topics, record_all: false });
+  });
+
+  document.getElementById("btn-bag-stop").addEventListener("click", () => {
+    document.getElementById("btn-bag-stop").disabled = true;
+    sendServerAction("rosbag_stop");
+  });
+
+  // Shutdown Modal actions
+  document.getElementById("btn-shutdown-open").addEventListener("click", openShutdownModal);
+  document.getElementById("btn-shutdown-close").addEventListener("click", closeShutdownModal);
+  document.getElementById("btn-shutdown-cancel").addEventListener("click", closeShutdownModal);
+  document.getElementById("modal-shutdown").addEventListener("click", (e) => {
+    if (e.target.id === "modal-shutdown") closeShutdownModal();
+  });
+  document.getElementById("btn-shutdown-confirm").addEventListener("click", () => {
+    document.getElementById("btn-shutdown-confirm").disabled = true;
+    sendServerAction("system_shutdown", { confirm: true });
+  });
 
   function updateTelemetryHud() {
     document.getElementById("stat-tf").textContent = state.tfSource;

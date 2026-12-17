@@ -16,6 +16,7 @@ def generate_launch_description():
     pose_graph_optimizer_param = os.path.join(config_dir, 'pose_graph_optimizer_param.yaml')
     map_builder_param = os.path.join(config_dir, 'map_builder_param.yaml')
     loop_closure_param = os.path.join(config_dir, 'loop_closure_param.yaml')
+    web_viewer_param = os.path.join(pkg_share_dir, 'config', 'web_viewer_param.yaml')
 
     use_sim_time_arg = DeclareLaunchArgument('use_sim_time', default_value='false')
     web_port_arg = DeclareLaunchArgument('web_port', default_value='8080')
@@ -63,10 +64,13 @@ def generate_launch_description():
                 package='simple_slam',
                 plugin='simple_slam::WebViewer',
                 name='web_viewer',
-                parameters=[{
-                    'web_viewer.host': LaunchConfiguration('web_host'),
-                    'web_viewer.port': ParameterValue(LaunchConfiguration('web_port'), value_type=int),
-                }],
+                parameters=[
+                    web_viewer_param,
+                    {
+                        'web_viewer.host': LaunchConfiguration('web_host'),
+                        'web_viewer.port': ParameterValue(LaunchConfiguration('web_port'), value_type=int),
+                    },
+                ],
                 extra_arguments=[{'use_intra_process_comms': True}],
             ),
         ],

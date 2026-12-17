@@ -115,6 +115,54 @@ namespace simple_slam {
     return result;
   }
 
+  inline bool extractJsonBoolField(const std::string& json, const std::string& key, bool default_val = false) {
+    const std::string pattern = "\"" + key + "\"";
+    size_t key_pos            = json.find(pattern);
+    if (key_pos == std::string::npos) return default_val;
+    size_t colon_pos = json.find(':', key_pos + pattern.size());
+    if (colon_pos == std::string::npos) return default_val;
+    size_t i = colon_pos + 1;
+    while (i < json.size() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\n' || json[i] == '\r')) ++i;
+    if (json.compare(i, 4, "true") == 0) return true;
+    if (json.compare(i, 5, "false") == 0) return false;
+    return default_val;
+  }
+
+  inline std::vector<std::string> extractJsonStringArrayField(const std::string& json, const std::string& key) {
+    std::vector<std::string> out;
+    const std::string pattern = "\"" + key + "\"";
+    size_t key_pos            = json.find(pattern);
+    if (key_pos == std::string::npos) return out;
+    size_t colon_pos = json.find(':', key_pos + pattern.size());
+    if (colon_pos == std::string::npos) return out;
+    size_t start_arr = json.find('[', colon_pos + 1);
+    if (start_arr == std::string::npos) return out;
+
+    size_t i = start_arr + 1;
+    while (i < json.size()) {
+      while (i < json.size() && (json[i] == ' ' || json[i] == ',' || json[i] == '\t' || json[i] == '\n' || json[i] == '\r')) ++i;
+      if (i >= json.size() || json[i] == ']') break;
+      if (json[i] != '\"') {
+        ++i;
+        continue;
+      }
+      ++i; // skip opening quote
+      std::string item;
+      while (i < json.size() && json[i] != '\"') {
+        if (json[i] == '\\' && i + 1 < json.size()) {
+          ++i;
+          item.push_back(json[i]);
+        } else {
+          item.push_back(json[i]);
+        }
+        ++i;
+      }
+      if (i < json.size() && json[i] == '\"') ++i;
+      out.push_back(std::move(item));
+    }
+    return out;
+  }
+
   inline std::vector<uint8_t> packPointCloudFrame(WebBinaryType type, const float* xyz_data, uint32_t point_count) {
     const size_t payload_bytes = static_cast<size_t>(point_count) * 3 * sizeof(float);
     std::vector<uint8_t> buf(8 + payload_bytes, 0);
@@ -242,7 +290,16 @@ namespace simple_slam {
         std::lock_guard<std::mutex> lock(state_mtx_);
         latest_pose_json_ = shared_text;
       }
-      broadcastText(shared_text, true);
+      broadcastText(shared_text, 0xF0);
+    }
+
+    void updateSystemStateJson(const std::string& sys_json) {
+      auto shared_text = std::make_shared<std::string>(sys_json);
+      {
+        std::lock_guard<std::mutex> lock(state_mtx_);
+        latest_system_state_json_ = shared_text;
+      }
+      broadcastText(shared_text, 0xF1);
     }
 
     void pushLog(const web_log_entry_t& entry) {
@@ -255,7 +312,17 @@ namespace simple_slam {
       }
       std::string json = "{\"type\":\"log\",\"level\":\"" + escapeJsonString(entry.level) + "\",\"node\":\"" + escapeJsonString(entry.node) +
                          "\",\"msg\":\"" + escapeJsonString(entry.msg) + "\"}";
-      broadcastText(std::make_shared<std::string>(std::move(json)), false);
+      broadcastText(std::make_shared<std::string>(std::move(json)), 0);
+    }
+
+    void clearVisualState() {
+      {
+        std::lock_guard<std::mutex> lock(state_mtx_);
+        latest_binary_.clear();
+        latest_pose_json_.reset();
+        log_buffer_.clear();
+      }
+      broadcastText(std::make_shared<std::string>("{\"type\":\"viewer_reset\"}"), 0);
     }
 
     size_t clientCount() const { return client_count_.load(); }
@@ -503,6 +570,7 @@ namespace simple_slam {
     mutable std::mutex state_mtx_;
     std::unordered_map<uint8_t, std::shared_ptr<std::vector<uint8_t>>> latest_binary_;
     std::shared_ptr<std::string> latest_pose_json_;
+    std::shared_ptr<std::string> latest_system_state_json_;
     std::deque<web_log_entry_t> log_buffer_;
     std::vector<web_action_def_t> action_defs_;
     std::unordered_map<std::string, ActionHandler> action_handlers_;
@@ -548,9 +616,9 @@ namespace simple_slam {
       });
     }
 
-    void broadcastText(std::shared_ptr<std::string> text, bool coalesce_pose) {
+    void broadcastText(std::shared_ptr<std::string> text, uint8_t coalesce_key) {
       if (!running_ || !ioc_) return;
-      net::post(*ioc_, [this, t = std::move(text), key = static_cast<uint8_t>(coalesce_pose ? 0xF0 : 0)]() {
+      net::post(*ioc_, [this, t = std::move(text), key = coalesce_key]() {
         for (const auto& s : sessions_) {
           OutboundMsg msg;
           msg.is_binary    = false;
@@ -565,6 +633,7 @@ namespace simple_slam {
       std::string actions_json;
       std::string logs_json;
       std::shared_ptr<std::string> pose_json;
+      std::shared_ptr<std::string> system_state_json;
       std::vector<std::pair<uint8_t, std::shared_ptr<std::vector<uint8_t>>>> binary_layers;
 
       {
@@ -592,7 +661,8 @@ namespace simple_slam {
         lg << "]}";
         logs_json = lg.str();
 
-        pose_json = latest_pose_json_;
+        pose_json         = latest_pose_json_;
+        system_state_json = latest_system_state_json_;
         for (const auto& kv : latest_binary_) {
           binary_layers.emplace_back(kv.first, kv.second);
         }
@@ -602,6 +672,13 @@ namespace simple_slam {
         OutboundMsg m;
         m.is_binary = false;
         m.text_data = std::make_shared<std::string>(std::move(actions_json));
+        session->enqueue(std::move(m));
+      }
+      if (system_state_json) {
+        OutboundMsg m;
+        m.is_binary    = false;
+        m.coalesce_key = 0xF1;
+        m.text_data    = system_state_json;
         session->enqueue(std::move(m));
       }
       {

@@ -1,0 +1,34 @@
+/**:
+  ros__parameters:
+    web_viewer:
+      # 待ち受けアドレス ("0.0.0.0" で同一ネットワークの他端末からアクセス可能)
+      host: "0.0.0.0"
+      # HTTP / WebSocket ポート番号
+      port: 8080
+      # Web UI ファイル配置ディレクトリ (空文字の場合は simple_slam/share/web を自動検出)
+      web_root: ""
+
+      # SLAM 用 launch ファイルを読み取るディレクトリ
+      # 空文字の場合は simple_slam の launch ディレクトリを自動検出します
+      # 例: "/home/f11/ros2_ws/src/simple_slam/simple_slam/launch"
+      launch_dir: ""
+
+      # rosbag のデフォルト保存ディレクトリ
+      default_rosbag_dir: "~/rosbag"
+
+      # PC シャットダウン用コマンド (空文字の場合は systemctl poweroff / sudo -n shutdown -h now を順に試行)
+      shutdown_command: ""
+
+      # TF フレーム名
+      map_frame_id: "map"
+      odom_frame_id: "odom"
+      base_frame_id: "base_link"
+
+      # ネットワーク転送用の最大点数 (上限を超える場合は均等間引き)
+      max_global_points: 300000
+      max_local_points: 100000
+      max_current_points: 50000
+
+      # 送信レート [Hz]
+      pose_publish_rate: 20.0
+      current_cloud_rate: 10.0

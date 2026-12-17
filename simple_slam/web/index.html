@@ -19,12 +19,116 @@
       <!-- View Switch Tabs (populated from VIEW_TABS in app.js) -->
       <nav class="tab-strip" id="view-tabs" aria-label="Views"></nav>
 
-      <!-- Top Tab-style Action Buttons (server actions + client quick actions) -->
+      <!-- Top Tab-style Action Buttons (system controls + server actions + client quick actions) -->
       <div class="action-strip" id="action-tabs" aria-label="Actions">
+        <div class="tab-group" id="system-actions">
+          <button class="tab-action-btn" id="btn-slam-panel" title="Launch / Stop SLAM">
+            <span class="mini-dot" id="dot-slam"></span>
+            <span id="label-slam-btn">SLAM</span>
+          </button>
+          <button class="tab-action-btn" id="btn-rosbag-panel" title="Record Rosbag">
+            <span class="mini-dot" id="dot-rosbag"></span>
+            <span id="label-rosbag-btn">Rosbag</span>
+          </button>
+        </div>
         <div class="tab-group" id="server-actions"></div>
         <div class="tab-group" id="client-actions"></div>
+        <div class="tab-group">
+          <button class="tab-action-btn danger" id="btn-shutdown-open" title="Shutdown host PC">Shutdown</button>
+        </div>
       </div>
     </header>
+
+    <!-- Anchored Top Popovers (SLAM Launch & Rosbag Recorder) -->
+    <div class="top-popover hidden" id="popover-slam" role="dialog" aria-label="SLAM Launcher">
+      <div class="popover-header">
+        <span>SLAM Launch Control</span>
+        <button class="icon-btn" data-close-popover="popover-slam">&times;</button>
+      </div>
+      <div class="popover-body">
+        <div class="status-banner" id="slam-status-banner">
+          <span class="mini-dot" id="dot-slam-banner"></span>
+          <span id="slam-status-text">IDLE</span>
+        </div>
+        <div class="ctrl-group">
+          <label for="slam-launch-dir-input">Launch Directory (empty = auto)</label>
+          <div class="inline-row">
+            <input type="text" id="slam-launch-dir-input" value="" placeholder="auto (simple_slam/launch)" />
+            <button class="mini-btn" id="btn-apply-launch-dir" title="Apply directory and rescan">Apply</button>
+          </div>
+        </div>
+        <div class="ctrl-group">
+          <label for="slam-launch-select">Launch File</label>
+          <div class="inline-row">
+            <select id="slam-launch-select"></select>
+            <button class="mini-btn" id="btn-refresh-launch" title="Refresh launch files">&#x21bb;</button>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button class="solid-btn primary" id="btn-slam-start">Start SLAM</button>
+          <button class="solid-btn danger" id="btn-slam-stop" disabled>Stop SLAM</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="top-popover wide hidden" id="popover-rosbag" role="dialog" aria-label="Rosbag Recorder">
+      <div class="popover-header">
+        <span>Rosbag Recorder</span>
+        <button class="icon-btn" data-close-popover="popover-rosbag">&times;</button>
+      </div>
+      <div class="popover-body">
+        <div class="status-banner" id="bag-status-banner">
+          <span class="mini-dot" id="dot-bag-banner"></span>
+          <span id="bag-status-text">IDLE</span>
+        </div>
+        <div class="ctrl-group">
+          <label for="bag-dir-input">Save Directory (default: ~/rosbag)</label>
+          <input type="text" id="bag-dir-input" value="~/rosbag" placeholder="~/rosbag" />
+        </div>
+        <div class="ctrl-group">
+          <label for="bag-name-input">Bag Name Prefix (optional)</label>
+          <input type="text" id="bag-name-input" value="" placeholder="rosbag (auto timestamp)" />
+        </div>
+        <div class="ctrl-group">
+          <div class="topic-header">
+            <label>Topics (<span id="bag-topic-count">0 / 0</span>)</label>
+            <div class="topic-presets">
+              <button class="mini-btn" id="btn-topics-exclude-heavy" title="Exclude /map, global_map, local_map, rosout, etc.">No Heavy</button>
+              <button class="mini-btn" id="btn-topics-all">All</button>
+              <button class="mini-btn" id="btn-topics-none">None</button>
+              <button class="mini-btn" id="btn-topics-refresh" title="Refresh active ROS 2 topics">&#x21bb;</button>
+            </div>
+          </div>
+          <input type="text" id="bag-topic-search" class="topic-search" placeholder="Filter topics..." />
+          <div class="topic-list" id="bag-topic-list">
+            <div class="topic-empty">Waiting for ROS 2 topics...</div>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button class="solid-btn primary" id="btn-bag-start">Start Recording</button>
+          <button class="solid-btn danger" id="btn-bag-stop" disabled>Stop Recording</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Shutdown Confirmation Modal -->
+    <div class="modal-backdrop hidden" id="modal-shutdown" role="dialog" aria-modal="true" aria-labelledby="shutdown-modal-title">
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <span id="shutdown-modal-title">PC シャットダウンの確認</span>
+          <button class="icon-btn" id="btn-shutdown-close">&times;</button>
+        </div>
+        <div class="modal-body">
+          <p class="modal-warn">ホスト PC をシャットダウン（電源OFF）します。よろしいですか？</p>
+          <p class="modal-note">実行中の Rosbag 記録や SLAM プロセスがある場合は、安全に停止してからシャットダウンを実行します。</p>
+          <div class="modal-status-box" id="shutdown-active-info"></div>
+        </div>
+        <div class="modal-footer">
+          <button class="solid-btn" id="btn-shutdown-cancel">キャンセル</button>
+          <button class="solid-btn danger" id="btn-shutdown-confirm">シャットダウン実行</button>
+        </div>
+      </div>
+    </div>
 
     <!-- Main Workspace -->
     <main class="workspace">

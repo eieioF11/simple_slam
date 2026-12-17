@@ -1,14 +1,17 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <iomanip>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -30,6 +33,7 @@
 
 #include "extension_node/extension_node.hpp"
 #include "simple_slam/viewer/web_viewer_server.hpp"
+#include "simple_slam/viewer/web_viewer_system.hpp"
 
 namespace simple_slam {
 
@@ -45,14 +49,25 @@ namespace simple_slam {
       server_cfg.port     = static_cast<uint16_t>(param<int>("web_viewer.port", 8080));
       server_cfg.web_root = param<std::string>("web_viewer.web_root", "");
 
-      if (server_cfg.web_root.empty()) {
-        try {
-          server_cfg.web_root = ament_index_cpp::get_package_share_directory("simple_slam") + "/web";
-        } catch (const std::exception& e) {
-          RCLCPP_WARN(this->get_logger(), "Failed to resolve simple_slam share dir (%s). Falling back to ./web", e.what());
-          server_cfg.web_root = "web";
-        }
+      std::string pkg_share_dir;
+      try {
+        pkg_share_dir = ament_index_cpp::get_package_share_directory("simple_slam");
+      } catch (const std::exception& e) {
+        RCLCPP_WARN(this->get_logger(), "Failed to resolve simple_slam share dir (%s).", e.what());
       }
+
+      if (server_cfg.web_root.empty()) {
+        server_cfg.web_root = pkg_share_dir.empty() ? "web" : (pkg_share_dir + "/web");
+      }
+
+      custom_launch_dir_ = param<std::string>("web_viewer.launch_dir", "");
+      if (!pkg_share_dir.empty()) {
+        default_launch_dir_ = pkg_share_dir + "/launch";
+      }
+
+      default_rosbag_dir_ = param<std::string>("web_viewer.default_rosbag_dir", "~/rosbag");
+      active_rosbag_dir_  = default_rosbag_dir_;
+      shutdown_command_   = param<std::string>("web_viewer.shutdown_command", "");
 
       map_frame_id_  = param<std::string>("web_viewer.map_frame_id", "map");
       odom_frame_id_ = param<std::string>("web_viewer.odom_frame_id", "odom");
@@ -77,6 +92,9 @@ namespace simple_slam {
       // 新しい ROS サービス呼び出しボタンを追加する場合は、同様に registerTriggerServiceAction(...) を追加してください
       registerTriggerServiceAction("save_map", "Save Map", "save_map", "primary");
 
+      // SLAM Launch / Rosbag / Shutdown 制御アクション登録
+      registerSystemActions();
+
       global_map_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
           "map_builder/global_map", rclcpp::QoS(1).transient_local(), std::bind(&WebViewer::globalMapCallback, this, std::placeholders::_1));
 
@@ -97,6 +115,10 @@ namespace simple_slam {
 
       auto pose_period = std::chrono::milliseconds(static_cast<int>(1000.0 / std::max(1.0, pose_rate_hz)));
       pose_timer_      = this->create_wall_timer(pose_period, std::bind(&WebViewer::publishPoseAndStats, this));
+      system_timer_    = this->create_wall_timer(std::chrono::seconds(1), std::bind(&WebViewer::publishSystemState, this));
+
+      // 初回システム状態をキャッシュしておく
+      publishSystemState();
 
       if (!server_->start()) {
         RCLCPP_ERROR(this->get_logger(), "Failed to start Web Viewer HTTP/WebSocket server on %s:%u", server_cfg.host.c_str(), server_cfg.port);
@@ -108,9 +130,12 @@ namespace simple_slam {
 
     ~WebViewer() {
       RCLCPP_INFO(this->get_logger(), "Shutting down Web Viewer Component...");
+      shutting_down_ = true;
       if (server_) {
         server_->stop();
       }
+      rosbag_proc_.stop(5000);
+      slam_proc_.stop(5000);
     }
 
     void registerTriggerServiceAction(const std::string& id, const std::string& label, const std::string& service_name,
@@ -153,6 +178,18 @@ namespace simple_slam {
     std::string odom_frame_id_;
     std::string base_frame_id_;
 
+    std::string custom_launch_dir_;
+    std::string default_launch_dir_;
+    std::string default_rosbag_dir_;
+    std::string active_rosbag_dir_;
+    std::atomic<size_t> active_rosbag_topic_count_{0};
+    std::string shutdown_command_;
+
+    ManagedProcess slam_proc_;
+    ManagedProcess rosbag_proc_;
+    std::mutex sys_mtx_;
+    std::atomic<bool> shutting_down_{false};
+
     size_t max_global_points_  = 300000;
     size_t max_local_points_   = 100000;
     size_t max_current_points_ = 50000;
@@ -179,6 +216,273 @@ namespace simple_slam {
     rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr grid_map_sub_;
     rclcpp::Subscription<rcl_interfaces::msg::Log>::SharedPtr rosout_sub_;
     rclcpp::TimerBase::SharedPtr pose_timer_;
+    rclcpp::TimerBase::SharedPtr system_timer_;
+
+    std::vector<std::string> getLaunchSearchDirs() {
+      std::vector<std::string> dirs;
+      std::string custom;
+      {
+        std::lock_guard<std::mutex> lock(sys_mtx_);
+        custom = custom_launch_dir_;
+      }
+      if (!custom.empty()) {
+        dirs.push_back(custom);
+      }
+      if (!default_launch_dir_.empty()) {
+        dirs.push_back(default_launch_dir_);
+      }
+      // ワークスペースの標準パスもフォールバックとして探索
+      dirs.push_back("~/ros2_ws/src/simple_slam/simple_slam/launch");
+      dirs.push_back("launch");
+      return dirs;
+    }
+
+    void registerSystemActions() {
+      // 1. SLAM Launch 起動
+      server_->registerAction({"slam_start", "Start SLAM", "primary", "system"},
+                              [this](const std::string& raw_json, WebViewerServer::ActionResponder respond) {
+                                std::string launch_file = extractJsonStringField(raw_json, "launch_file");
+                                if (launch_file.empty()) {
+                                  respond(false, "Launch file is not specified.");
+                                  return;
+                                }
+
+                                auto files = scanLaunchFiles(getLaunchSearchDirs());
+                                std::string matched_path;
+                                for (const auto& f : files) {
+                                  if (f.name == launch_file) {
+                                    matched_path = f.path;
+                                    break;
+                                  }
+                                }
+                                if (matched_path.empty()) {
+                                  respond(false, "Launch file not found: " + launch_file);
+                                  return;
+                                }
+
+                                std::string err;
+                                bool ok = false;
+                                {
+                                  std::lock_guard<std::mutex> lock(sys_mtx_);
+                                  ok = slam_proc_.start({"ros2", "launch", matched_path}, launch_file, matched_path, err);
+                                }
+                                publishSystemState();
+                                if (ok) {
+                                  RCLCPP_INFO(this->get_logger(), "Started SLAM launch: %s (%s)", launch_file.c_str(), matched_path.c_str());
+                                  respond(true, "Started SLAM: " + launch_file);
+                                } else {
+                                  RCLCPP_WARN(this->get_logger(), "Failed to start SLAM launch: %s", err.c_str());
+                                  respond(false, err);
+                                }
+                              });
+
+      // 2. SLAM Launch 停止
+      server_->registerAction({"slam_stop", "Stop SLAM", "danger", "system"},
+                              [this](const std::string& /*raw_json*/, WebViewerServer::ActionResponder respond) {
+                                std::thread([this, respond]() {
+                                  bool stopped = false;
+                                  {
+                                    std::lock_guard<std::mutex> lock(sys_mtx_);
+                                    stopped = slam_proc_.stop(5000);
+                                  }
+                                  if (!shutting_down_) {
+                                    publishSystemState();
+                                  }
+                                  if (stopped) {
+                                    RCLCPP_INFO(this->get_logger(), "Stopped SLAM launch process.");
+                                    respond(true, "SLAM stopped.");
+                                  } else {
+                                    respond(false, "SLAM is not currently running.");
+                                  }
+                                }).detach();
+                              });
+
+      // 3. Launch ファイル一覧更新 / ディレクトリ変更
+      server_->registerAction({"refresh_launch_files", "Refresh Launch", "default", "system"},
+                              [this](const std::string& raw_json, WebViewerServer::ActionResponder respond) {
+                                std::string new_dir = extractJsonStringField(raw_json, "launch_dir");
+                                if (raw_json.find("\"launch_dir\"") != std::string::npos) {
+                                  std::lock_guard<std::mutex> lock(sys_mtx_);
+                                  custom_launch_dir_ = new_dir;
+                                }
+                                publishSystemState();
+                                auto files = scanLaunchFiles(getLaunchSearchDirs());
+                                respond(true, "Found " + std::to_string(files.size()) + " launch file(s).");
+                              });
+
+      // 3.5 Viewer リセット（表示中の点群・マップ・パス・TF・ログを全消去）
+      server_->registerAction({"viewer_reset", "Clear Viewer", "default", "system"},
+                              [this](const std::string& /*raw_json*/, WebViewerServer::ActionResponder respond) {
+                                global_pt_count_  = 0;
+                                local_pt_count_   = 0;
+                                current_pt_count_ = 0;
+                                path_pt_count_    = 0;
+                                if (tf_buffer_) {
+                                  tf_buffer_->clear();
+                                }
+                                server_->clearVisualState();
+                                RCLCPP_INFO(this->get_logger(), "Web Viewer display state cleared.");
+                                respond(true, "Viewer cleared.");
+                              });
+
+      // 4. Rosbag 記録開始
+      server_->registerAction({"rosbag_start", "Start Rosbag", "primary", "system"},
+                              [this](const std::string& raw_json, WebViewerServer::ActionResponder respond) {
+                                std::string dir_raw  = extractJsonStringField(raw_json, "dir");
+                                std::string bag_name = sanitizeBagPrefix(extractJsonStringField(raw_json, "bag_name"));
+                                bool record_all      = extractJsonBoolField(raw_json, "record_all", false);
+                                auto topics          = extractJsonStringArrayField(raw_json, "topics");
+
+                                if (dir_raw.empty()) {
+                                  dir_raw = default_rosbag_dir_;
+                                }
+                                std::string expanded_dir = expandHomePath(dir_raw);
+
+                                std::error_code ec;
+                                std::filesystem::create_directories(expanded_dir, ec);
+                                if (ec) {
+                                  respond(false, "Failed to create directory '" + expanded_dir + "': " + ec.message());
+                                  return;
+                                }
+
+                                std::string prefix      = bag_name.empty() ? "rosbag" : bag_name;
+                                std::string output_path = (std::filesystem::path(expanded_dir) / (prefix + "_" + makeTimestampString())).string();
+
+                                std::vector<std::string> args = {"ros2", "bag", "record", "-o", output_path};
+                                size_t valid_topic_count      = 0;
+
+                                if (record_all) {
+                                  args.push_back("-a");
+                                } else {
+                                  for (const auto& t : topics) {
+                                    if (t.empty() || t[0] != '/' || t.find_first_of(" \t\r\n") != std::string::npos) continue;
+                                    args.push_back(t);
+                                    ++valid_topic_count;
+                                  }
+                                  if (valid_topic_count == 0) {
+                                    respond(false, "No topics selected for rosbag recording.");
+                                    return;
+                                  }
+                                }
+
+                                std::string err;
+                                bool ok = false;
+                                {
+                                  std::lock_guard<std::mutex> lock(sys_mtx_);
+                                  active_rosbag_dir_         = dir_raw;
+                                  active_rosbag_topic_count_ = valid_topic_count;
+                                  ok                         = rosbag_proc_.start(args, output_path, dir_raw, err);
+                                }
+                                publishSystemState();
+                                if (ok) {
+                                  RCLCPP_INFO(this->get_logger(), "Started rosbag recording -> %s (%zu topics)", output_path.c_str(),
+                                              valid_topic_count);
+                                  respond(true, "Recording rosbag to " + output_path);
+                                } else {
+                                  RCLCPP_WARN(this->get_logger(), "Failed to start rosbag recording: %s", err.c_str());
+                                  respond(false, err);
+                                }
+                              });
+
+      // 5. Rosbag 記録停止
+      server_->registerAction({"rosbag_stop", "Stop Rosbag", "danger", "system"},
+                              [this](const std::string& /*raw_json*/, WebViewerServer::ActionResponder respond) {
+                                std::thread([this, respond]() {
+                                  std::string saved_path;
+                                  bool stopped = false;
+                                  {
+                                    std::lock_guard<std::mutex> lock(sys_mtx_);
+                                    auto st    = rosbag_proc_.getStatus();
+                                    saved_path = st.label;
+                                    stopped    = rosbag_proc_.stop(8000);
+                                  }
+                                  if (!shutting_down_) {
+                                    publishSystemState();
+                                  }
+                                  if (stopped) {
+                                    RCLCPP_INFO(this->get_logger(), "Stopped rosbag recording: %s", saved_path.c_str());
+                                    respond(true, "Rosbag saved: " + saved_path);
+                                  } else {
+                                    respond(false, "Rosbag is not currently recording.");
+                                  }
+                                }).detach();
+                              });
+
+      // 6. ROS トピック一覧更新
+      server_->registerAction({"refresh_topics", "Refresh Topics", "default", "system"},
+                              [this](const std::string& /*raw_json*/, WebViewerServer::ActionResponder respond) {
+                                publishSystemState();
+                                respond(true, "Topic list refreshed.");
+                              });
+
+      // 7. PC シャットダウン (確認フラグ必須)
+      server_->registerAction({"system_shutdown", "Shutdown", "danger", "system"},
+                              [this](const std::string& raw_json, WebViewerServer::ActionResponder respond) {
+                                if (!extractJsonBoolField(raw_json, "confirm", false)) {
+                                  respond(false, "Shutdown rejected: confirmation is required.");
+                                  return;
+                                }
+                                RCLCPP_WARN(this->get_logger(), "Host PC shutdown requested from Web Viewer!");
+                                std::thread([this, respond]() {
+                                  {
+                                    std::lock_guard<std::mutex> lock(sys_mtx_);
+                                    rosbag_proc_.stop(5000);
+                                    slam_proc_.stop(5000);
+                                  }
+                                  if (!shutting_down_) {
+                                    publishSystemState();
+                                  }
+                                  std::string msg;
+                                  bool ok = executeShutdownCommand(shutdown_command_, msg);
+                                  if (ok) {
+                                    RCLCPP_WARN(this->get_logger(), "%s", msg.c_str());
+                                  } else {
+                                    RCLCPP_ERROR(this->get_logger(), "%s", msg.c_str());
+                                  }
+                                  respond(ok, msg);
+                                }).detach();
+                              });
+    }
+
+    void publishSystemState() {
+      auto search_dirs  = getLaunchSearchDirs();
+      auto launch_files = scanLaunchFiles(search_dirs);
+      auto slam_st      = slam_proc_.getStatus();
+      auto bag_st       = rosbag_proc_.getStatus();
+
+      std::string bag_dir;
+      std::string current_launch_dir;
+      {
+        std::lock_guard<std::mutex> lock(sys_mtx_);
+        bag_dir            = active_rosbag_dir_.empty() ? default_rosbag_dir_ : active_rosbag_dir_;
+        current_launch_dir = custom_launch_dir_.empty() ? default_launch_dir_ : custom_launch_dir_;
+      }
+
+      auto topics_map = this->get_topic_names_and_types();
+
+      std::ostringstream ss;
+      ss << "{\"type\":\"system_state\",\"launch_dir\":\"" << escapeJsonString(current_launch_dir) << "\",\"launch_files\":[";
+      for (size_t i = 0; i < launch_files.size(); ++i) {
+        if (i > 0) ss << ",";
+        ss << "{\"name\":\"" << escapeJsonString(launch_files[i].name) << "\",\"path\":\"" << escapeJsonString(launch_files[i].path) << "\"}";
+      }
+      ss << "],\"slam\":{\"running\":" << (slam_st.running ? "true" : "false") << ",\"launch_file\":\"" << escapeJsonString(slam_st.label)
+         << "\",\"uptime_sec\":" << slam_st.elapsed_sec << "},\"rosbag\":{\"recording\":" << (bag_st.running ? "true" : "false")
+         << ",\"default_dir\":\"" << escapeJsonString(default_rosbag_dir_) << "\",\"dir\":\"" << escapeJsonString(bag_dir)
+         << "\",\"output_path\":\"" << escapeJsonString(bag_st.label) << "\",\"duration_sec\":" << bag_st.elapsed_sec
+         << ",\"topic_count\":" << active_rosbag_topic_count_.load() << "},\"topics\":[";
+
+      bool first_topic = true;
+      for (const auto& kv : topics_map) {
+        if (!first_topic) ss << ",";
+        first_topic           = false;
+        std::string type_name = kv.second.empty() ? "" : kv.second.front();
+        ss << "{\"name\":\"" << escapeJsonString(kv.first) << "\",\"type\":\"" << escapeJsonString(type_name) << "\"}";
+      }
+      ss << "]}";
+
+      server_->updateSystemStateJson(ss.str());
+    }
 
     Eigen::Matrix4f lookupMapToOdom() const {
       try {
@@ -228,10 +532,10 @@ namespace simple_slam {
     }
 
     void globalMapCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
-      auto xyz           = extractPoints(msg, max_global_points_, nullptr);
-      uint32_t pt_count  = static_cast<uint32_t>(xyz.size() / 3);
-      global_pt_count_   = pt_count;
-      auto frame         = packPointCloudFrame(WebBinaryType::GLOBAL_MAP, xyz.data(), pt_count);
+      auto xyz          = extractPoints(msg, max_global_points_, nullptr);
+      uint32_t pt_count = static_cast<uint32_t>(xyz.size() / 3);
+      global_pt_count_  = pt_count;
+      auto frame        = packPointCloudFrame(WebBinaryType::GLOBAL_MAP, xyz.data(), pt_count);
       server_->updateBinaryLayer(WebBinaryType::GLOBAL_MAP, std::move(frame));
     }
 
