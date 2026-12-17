@@ -5,6 +5,13 @@ lio_odometry:
       base_frame_id: "base_link"
       voxel_size: 0.25
       local_map_voxel_size: 0.25
+      factor_type: "vgicp" # "point_to_plane" または "vgicp"
+      vgicp:
+        voxel_size: 0.5 # VLP-16/屋外なら 0.5〜1.0、Mid-360/屋内なら 0.25〜0.5
+        num_neighbors: 10
+        lru_horizon: 100
+        lru_clear_cycle: 10
+        sigma: 0.05
       max_correspondences: 400
       num_threads: 4
       opt_outer_iterations: 4
