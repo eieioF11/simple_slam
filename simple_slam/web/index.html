@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>simple_slam Web Viewer</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Top Tab & Action Bar -->
+    <header class="topbar">
+      <div class="topbar-brand">
+        <span class="status-dot" id="conn-dot" title="WebSocket status"></span>
+        <span class="brand-title">simple_slam</span>
+        <span class="conn-label" id="conn-label">Connecting...</span>
+      </div>
+
+      <!-- View Switch Tabs (populated from VIEW_TABS in app.js) -->
+      <nav class="tab-strip" id="view-tabs" aria-label="Views"></nav>
+
+      <!-- Top Tab-style Action Buttons (server actions + client quick actions) -->
+      <div class="action-strip" id="action-tabs" aria-label="Actions">
+        <div class="tab-group" id="server-actions"></div>
+        <div class="tab-group" id="client-actions"></div>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <!-- 3D View Container (Global / Local / Split) -->
+      <section class="view-pane active" id="pane-3d">
+        <div class="viewport-grid" id="viewport-grid" data-layout="global">
+          <div class="viewport-box" id="vp-global">
+            <div class="viewport-badge">Global Map (3D)</div>
+            <canvas id="canvas-global"></canvas>
+          </div>
+          <div class="viewport-box" id="vp-local">
+            <div class="viewport-badge">Local Map (3D)</div>
+            <canvas id="canvas-local"></canvas>
+          </div>
+        </div>
+
+        <!-- Bottom-Left Compact Telemetry HUD -->
+        <div class="hud-telemetry" id="hud-telemetry">
+          <div class="hud-row"><span class="hud-key">TF</span><span class="hud-val" id="stat-tf">waiting...</span></div>
+          <div class="hud-row"><span class="hud-key">Pos</span><span class="hud-val" id="stat-pos">0.00, 0.00, 0.00</span></div>
+          <div class="hud-row"><span class="hud-key">Yaw</span><span class="hud-val" id="stat-yaw">0.0°</span></div>
+          <div class="hud-row"><span class="hud-key">Pts</span><span class="hud-val" id="stat-pts">G:0 / L:0 / C:0</span></div>
+          <div class="hud-row"><span class="hud-key">FPS</span><span class="hud-val" id="stat-fps">--</span></div>
+        </div>
+
+        <!-- Right Collapsible Controls Panel -->
+        <aside class="controls-panel" id="controls-panel">
+          <div class="panel-header">
+            <span>Display &amp; Camera</span>
+            <button class="icon-btn" id="btn-close-controls" title="Hide panel">&times;</button>
+          </div>
+          <div class="panel-body">
+            <div class="ctrl-group">
+              <label for="ctrl-follow">Follow Mode</label>
+              <select id="ctrl-follow">
+                <option value="off">Off</option>
+                <option value="lookat" selected>LookAt (Orbit)</option>
+                <option value="topdown">TopDown Follow</option>
+              </select>
+            </div>
+            <div class="ctrl-group">
+              <label for="ctrl-camera">Camera Mode</label>
+              <select id="ctrl-camera">
+                <option value="orbit" selected>Orbit (3D)</option>
+                <option value="topdown">TopDown (2D)</option>
+              </select>
+            </div>
+            <div class="ctrl-group">
+              <label for="ctrl-point-size">Point Size: <span id="val-point-size">2.5</span> px</label>
+              <input type="range" id="ctrl-point-size" min="1.0" max="8.0" step="0.5" value="2.5" />
+            </div>
+            <div class="ctrl-group">
+              <label for="ctrl-z-min">Z Color Range (<span id="val-z-range">-1.0 ~ 4.0</span> m)</label>
+              <div class="dual-range">
+                <input type="number" id="ctrl-z-min" value="-1.0" step="0.5" title="Z min" />
+                <span>~</span>
+                <input type="number" id="ctrl-z-max" value="4.0" step="0.5" title="Z max" />
+              </div>
+            </div>
+            <div class="ctrl-divider"></div>
+            <div class="ctrl-title">Layers</div>
+            <label class="ctrl-check"><input type="checkbox" id="layer-global" checked /> Global Map (Rainbow)</label>
+            <label class="ctrl-check"><input type="checkbox" id="layer-local" /> Local Map in Global View</label>
+            <label class="ctrl-check"><input type="checkbox" id="layer-current" checked /> Current Scan (White)</label>
+            <label class="ctrl-check"><input type="checkbox" id="layer-path" checked /> Optimized Path (Green)</label>
+            <label class="ctrl-check"><input type="checkbox" id="layer-grid2d" checked /> 2D Occupancy Plane</label>
+            <label class="ctrl-check"><input type="checkbox" id="layer-floor" checked /> Ground Reference Grid</label>
+            <label class="ctrl-check"><input type="checkbox" id="layer-axes" checked /> TF Axes (map / base / odom)</label>
+            <div class="ctrl-divider"></div>
+            <div class="ctrl-hint">
+              Left drag: Rotate &bull; Right / Shift+drag: Pan &bull; Wheel / Pinch: Zoom
+            </div>
+          </div>
+        </aside>
+      </section>
+
+      <!-- 2D Occupancy Grid View -->
+      <section class="view-pane" id="pane-grid">
+        <div class="grid-toolbar">
+          <span id="grid-info">Waiting for /map OccupancyGrid...</span>
+          <button class="mini-btn" id="btn-grid-fit">Fit Map</button>
+        </div>
+        <canvas id="canvas-grid2d"></canvas>
+      </section>
+
+      <!-- Full Logs View -->
+      <section class="view-pane" id="pane-logs">
+        <div class="log-toolbar">
+          <div class="log-filters" id="log-filters-full">
+            <button class="filter-chip active" data-level="ALL">ALL</button>
+            <button class="filter-chip" data-level="DEBUG">DEBUG</button>
+            <button class="filter-chip" data-level="INFO">INFO</button>
+            <button class="filter-chip" data-level="WARN">WARN</button>
+            <button class="filter-chip" data-level="ERROR">ERROR</button>
+          </div>
+          <input type="text" id="log-search" class="log-search" placeholder="Filter logs..." />
+          <label class="ctrl-check inline"><input type="checkbox" id="log-autoscroll" checked /> Auto-scroll</label>
+          <button class="mini-btn" id="btn-log-clear">Clear</button>
+        </div>
+        <div class="log-list" id="log-list-full"></div>
+      </section>
+
+      <!-- Collapsible Bottom Log Drawer (for peeking logs in 3D/2D views) -->
+      <div class="log-drawer" id="log-drawer">
+        <div class="log-drawer-header">
+          <span>System Logs (/rosout)</span>
+          <div class="log-drawer-actions">
+            <button class="mini-btn" id="btn-drawer-clear">Clear</button>
+            <button class="icon-btn" id="btn-drawer-close">&times;</button>
+          </div>
+        </div>
+        <div class="log-list compact" id="log-list-drawer"></div>
+      </div>
+    </main>
+
+    <!-- Toast Notifications -->
+    <div class="toast-container" id="toast-container"></div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

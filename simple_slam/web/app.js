@@ -1,0 +1,1378 @@
+(() => {
+  "use strict";
+
+  // =========================================================================
+  // 1. Extensible Top Bar Tabs & Buttons Configuration
+  //    新しいビュータブや上部ボタンを追加したい場合はここを編集します。
+  //    (C++側で server_->registerAction / registerTriggerServiceAction を使うと
+  //     サーバー連携ボタンも自動で上部バーに表示されます)
+  // =========================================================================
+  const VIEW_TABS = [
+    { id: "global", label: "3D Map",   pane: "pane-3d",   layout: "global" },
+    { id: "local",  label: "Local 3D", pane: "pane-3d",   layout: "local"  },
+    { id: "split",  label: "Split 3D", pane: "pane-3d",   layout: "split"  },
+    { id: "grid",   label: "2D Grid",  pane: "pane-grid", layout: null     },
+    { id: "logs",   label: "Logs",     pane: "pane-logs", layout: null     },
+  ];
+
+  // クライアント側の上部タブ型ボタン定義（独自ボタンを追加しやすい構造）
+  const CLIENT_TOP_BUTTONS = [
+    {
+      id: "btn-follow",
+      label: () => {
+        const names = { off: "Follow: Off", lookat: "Follow: Orbit", topdown: "Follow: Top" };
+        return names[state.followMode] || "Follow";
+      },
+      isActive: () => state.followMode !== "off",
+      onClick: () => {
+        const order = ["off", "lookat", "topdown"];
+        const next = order[(order.indexOf(state.followMode) + 1) % order.length];
+        setFollowMode(next);
+      },
+    },
+    {
+      id: "btn-reset-cam",
+      label: () => "Reset View",
+      onClick: () => {
+        globalScene.resetCamera(state.robotPos);
+        localScene.resetCamera(state.robotPos);
+        grid2d.fitToView();
+      },
+    },
+    {
+      id: "btn-controls",
+      label: () => "Controls",
+      isActive: () => !document.getElementById("controls-panel").classList.contains("hidden"),
+      onClick: () => {
+        document.getElementById("controls-panel").classList.toggle("hidden");
+        refreshClientButtons();
+      },
+    },
+    {
+      id: "btn-drawer",
+      label: () => "Log Drawer",
+      isActive: () => document.getElementById("log-drawer").classList.contains("open"),
+      onClick: () => {
+        document.getElementById("log-drawer").classList.toggle("open");
+        refreshClientButtons();
+        resizeAllCanvases();
+      },
+    },
+    // --- カスタムボタン追加例 ---
+    // {
+    //   id: "btn-custom",
+    //   label: () => "Custom Action",
+    //   style: "default", // "default" | "primary" | "danger"
+    //   onClick: () => sendServerAction("my_custom_action", {}),
+    // },
+  ];
+
+  // =========================================================================
+  // 2. Shared Application State
+  // =========================================================================
+  const BIN_TYPE = {
+    GLOBAL_MAP: 0x01,
+    LOCAL_MAP: 0x02,
+    CURRENT_CLOUD: 0x03,
+    PATH: 0x04,
+    GRID_MAP: 0x05,
+  };
+
+  const state = {
+    activeTab: "global",
+    followMode: "lookat", // "off" | "lookat" | "topdown"
+    cameraMode: "orbit",  // "orbit" | "topdown"
+    pointSize: 2.5,
+    zMin: -1.0,
+    zMax: 4.0,
+    layers: {
+      global: true,
+      local: false,
+      current: true,
+      path: true,
+      grid2d: true,
+      floor: true,
+      axes: true,
+    },
+    hasPose: false,
+    hasOdom: false,
+    mapPose: identityMat4(),
+    odomPose: identityMat4(),
+    robotPos: [0, 0, 0],
+    robotYaw: 0,
+    tfSource: "waiting...",
+    counts: { global: 0, local: 0, current: 0, path: 0 },
+    clients: 1,
+    pathData: null,
+    gridMeta: null,
+    logs: [],
+    logFilterLevel: "ALL",
+    logSearch: "",
+    serverActions: [],
+  };
+
+  // =========================================================================
+  // 3. Minimal Column-Major Mat4 Math Helpers (Z-Up ROS Coordinate System)
+  // =========================================================================
+  function identityMat4() {
+    return new Float32Array([
+      1, 0, 0, 0,
+      0, 1, 0, 0,
+      0, 0, 1, 0,
+      0, 0, 0, 1,
+    ]);
+  }
+
+  function mat4Multiply(a, b) {
+    const out = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      const b0 = b[c * 4 + 0];
+      const b1 = b[c * 4 + 1];
+      const b2 = b[c * 4 + 2];
+      const b3 = b[c * 4 + 3];
+      out[c * 4 + 0] = a[0] * b0 + a[4] * b1 + a[8]  * b2 + a[12] * b3;
+      out[c * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9]  * b2 + a[13] * b3;
+      out[c * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+      out[c * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+    }
+    return out;
+  }
+
+  function mat4Perspective(fovRad, aspect, near, far) {
+    const f = 1.0 / Math.tan(fovRad / 2);
+    const nf = 1.0 / (near - far);
+    const out = new Float32Array(16);
+    out[0] = f / aspect;
+    out[5] = f;
+    out[10] = (far + near) * nf;
+    out[11] = -1;
+    out[14] = 2 * far * near * nf;
+    return out;
+  }
+
+  function mat4LookAt(eye, target, up) {
+    let zx = eye[0] - target[0];
+    let zy = eye[1] - target[1];
+    let zz = eye[2] - target[2];
+    let len = Math.hypot(zx, zy, zz) || 1;
+    zx /= len; zy /= len; zz /= len;
+
+    let xx = up[1] * zz - up[2] * zy;
+    let xy = up[2] * zx - up[0] * zz;
+    let xz = up[0] * zy - up[1] * zx;
+    len = Math.hypot(xx, xy, xz);
+    if (len < 1e-6) {
+      xx = 1; xy = 0; xz = 0;
+    } else {
+      xx /= len; xy /= len; xz /= len;
+    }
+
+    const yx = zy * xz - zz * xy;
+    const yy = zz * xx - zx * xz;
+    const yz = zx * xy - zy * xx;
+
+    const out = new Float32Array(16);
+    out[0] = xx; out[4] = xy; out[8]  = xz; out[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+    out[1] = yx; out[5] = yy; out[9]  = yz; out[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+    out[2] = zx; out[6] = zy; out[10] = zz; out[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+    out[3] = 0;  out[7] = 0;  out[11] = 0;  out[15] = 1;
+    return out;
+  }
+
+  function mat4Scale(m, s) {
+    const out = new Float32Array(m);
+    for (let i = 0; i < 12; i++) out[i] *= s;
+    return out;
+  }
+
+  // =========================================================================
+  // 4. Pure WebGL 3D SLAM Renderer (Zero External Dependencies / Offline-safe)
+  // =========================================================================
+  class SlamScene3D {
+    constructor(canvas, mode) {
+      this.canvas = canvas;
+      this.mode = mode; // "global" | "local"
+      this.gl = canvas.getContext("webgl", { antialias: true, alpha: false, powerPreference: "high-performance" });
+      if (!this.gl) {
+        console.error("WebGL not supported");
+        return;
+      }
+
+      // Camera spherical parameters around target (Z-up)
+      this.cam = {
+        target: [0, 0, 0],
+        yaw: -Math.PI * 0.75,
+        pitch: 0.65,
+        distance: mode === "local" ? 18 : 35,
+      };
+
+      this.buffers = {
+        global:  { vbo: null, count: 0 },
+        local:   { vbo: null, count: 0 },
+        current: { vbo: null, count: 0 },
+        path:    { vbo: null, count: 0 },
+        floor:   { vbo: null, count: 0 },
+        axes:    { vbo: null, count: 0 },
+        quad:    { vbo: null, tex: null, hasData: false },
+      };
+
+      this._initShaders();
+      this._initStaticGeometry();
+      this._bindInteractions();
+      this.resize();
+    }
+
+    _compileShader(type, src) {
+      const gl = this.gl;
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        console.error("Shader error:", gl.getShaderInfoLog(s));
+      }
+      return s;
+    }
+
+    _createProgram(vsSrc, fsSrc) {
+      const gl = this.gl;
+      const p = gl.createProgram();
+      gl.attachShader(p, this._compileShader(gl.VERTEX_SHADER, vsSrc));
+      gl.attachShader(p, this._compileShader(gl.FRAGMENT_SHADER, fsSrc));
+      gl.linkProgram(p);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+        console.error("Program link error:", gl.getProgramInfoLog(p));
+      }
+      return p;
+    }
+
+    _initShaders() {
+      // Point Cloud Shader (Rainbow by Z or Flat color)
+      this.progPoints = this._createProgram(
+        `
+        attribute vec3 a_pos;
+        uniform mat4 u_mvp;
+        uniform float u_pointSize;
+        uniform int u_colorMode; // 0: flat, 1: rainbow Z
+        uniform vec4 u_flatColor;
+        uniform float u_zMin;
+        uniform float u_zMax;
+        varying vec4 v_color;
+
+        vec3 turboRainbow(float t) {
+          t = clamp(t, 0.0, 1.0);
+          float r = clamp(1.5 - abs(4.0 * t - 3.0), 0.0, 1.0);
+          float g = clamp(1.5 - abs(4.0 * t - 2.0), 0.0, 1.0);
+          float b = clamp(1.5 - abs(4.0 * t - 1.0), 0.0, 1.0);
+          return vec3(r, g, b);
+        }
+
+        void main() {
+          gl_Position = u_mvp * vec4(a_pos, 1.0);
+          gl_PointSize = u_pointSize;
+          if (u_colorMode == 1) {
+            float t = (a_pos.z - u_zMin) / max(0.001, u_zMax - u_zMin);
+            v_color = vec4(turboRainbow(t), 1.0);
+          } else {
+            v_color = u_flatColor;
+          }
+        }
+        `,
+        `
+        precision mediump float;
+        varying vec4 v_color;
+        void main() {
+          vec2 c = gl_PointCoord - vec2(0.5);
+          if (dot(c, c) > 0.25) discard;
+          gl_FragColor = v_color;
+        }
+        `
+      );
+
+      // Colored Line Shader (xyz + rgba)
+      this.progLines = this._createProgram(
+        `
+        attribute vec3 a_pos;
+        attribute vec4 a_col;
+        uniform mat4 u_mvp;
+        uniform float u_alpha;
+        varying vec4 v_col;
+        void main() {
+          gl_Position = u_mvp * vec4(a_pos, 1.0);
+          v_col = vec4(a_col.rgb, a_col.a * u_alpha);
+        }
+        `,
+        `
+        precision mediump float;
+        varying vec4 v_col;
+        void main() {
+          gl_FragColor = v_col;
+        }
+        `
+      );
+
+      // Flat Line Shader (xyz only, uniform color - for Path)
+      this.progFlatLine = this._createProgram(
+        `
+        attribute vec3 a_pos;
+        uniform mat4 u_mvp;
+        void main() {
+          gl_Position = u_mvp * vec4(a_pos, 1.0);
+        }
+        `,
+        `
+        precision mediump float;
+        uniform vec4 u_color;
+        void main() {
+          gl_FragColor = u_color;
+        }
+        `
+      );
+
+      // Textured Quad Shader (for 2D OccupancyGrid plane in 3D)
+      this.progQuad = this._createProgram(
+        `
+        attribute vec3 a_pos;
+        attribute vec2 a_uv;
+        uniform mat4 u_mvp;
+        varying vec2 v_uv;
+        void main() {
+          gl_Position = u_mvp * vec4(a_pos, 1.0);
+          v_uv = a_uv;
+        }
+        `,
+        `
+        precision mediump float;
+        uniform sampler2D u_tex;
+        uniform float u_alpha;
+        varying vec2 v_uv;
+        void main() {
+          vec4 c = texture2D(u_tex, v_uv);
+          gl_FragColor = vec4(c.rgb, c.a * u_alpha);
+        }
+        `
+      );
+    }
+
+    _initStaticGeometry() {
+      const gl = this.gl;
+
+      // Ground grid (-50m..+50m, step 2m)
+      const gridVerts = [];
+      const half = 50;
+      const step = 2;
+      for (let i = -half; i <= half; i += step) {
+        const major = (i % 10 === 0);
+        const c = major ? 0.25 : 0.15;
+        const a = major ? 0.8 : 0.5;
+        gridVerts.push(i, -half, -0.06, c, c, c + 0.04, a,  i, half, -0.06, c, c, c + 0.04, a);
+        gridVerts.push(-half, i, -0.06, c, c, c + 0.04, a,  half, i, -0.06, c, c, c + 0.04, a);
+      }
+      this.buffers.floor.vbo = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers.floor.vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(gridVerts), gl.STATIC_DRAW);
+      this.buffers.floor.count = gridVerts.length / 7;
+
+      // Coordinate axes (X=Red, Y=Green, Z=Blue, length 1.0m)
+      const axesVerts = new Float32Array([
+        0, 0, 0,  1, 0.2, 0.2, 1,   1, 0, 0,  1, 0.2, 0.2, 1,
+        0, 0, 0,  0.2, 1, 0.3, 1,   0, 1, 0,  0.2, 1, 0.3, 1,
+        0, 0, 0,  0.25, 0.55, 1, 1, 0, 0, 1,  0.25, 0.55, 1, 1,
+      ]);
+      this.buffers.axes.vbo = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers.axes.vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, axesVerts, gl.STATIC_DRAW);
+      this.buffers.axes.count = 6;
+
+      this.buffers.quad.vbo = gl.createBuffer();
+      this.buffers.quad.tex = gl.createTexture();
+    }
+
+    uploadFloat32(key, float32Array, count) {
+      if (!this.gl) return;
+      const gl = this.gl;
+      const b = this.buffers[key];
+      if (!b.vbo) b.vbo = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, b.vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, float32Array, gl.DYNAMIC_DRAW);
+      b.count = count;
+    }
+
+    uploadGridTexture(meta, rgbaPixels) {
+      if (!this.gl) return;
+      const gl = this.gl;
+      const x0 = meta.originX;
+      const y0 = meta.originY;
+      const x1 = x0 + meta.width * meta.resolution;
+      const y1 = y0 + meta.height * meta.resolution;
+      const z = -0.05;
+
+      const quad = new Float32Array([
+        x0, y0, z, 0, 0,
+        x1, y0, z, 1, 0,
+        x0, y1, z, 0, 1,
+        x1, y1, z, 1, 1,
+      ]);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers.quad.vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, quad, gl.DYNAMIC_DRAW);
+
+      gl.bindTexture(gl.TEXTURE_2D, this.buffers.quad.tex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, meta.width, meta.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgbaPixels);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      this.buffers.quad.hasData = true;
+    }
+
+    resetCamera(center) {
+      this.cam.target = [center[0], center[1], center[2]];
+      this.cam.yaw = -Math.PI * 0.75;
+      this.cam.pitch = state.cameraMode === "topdown" ? Math.PI * 0.495 : 0.65;
+      this.cam.distance = this.mode === "local" ? 18 : 35;
+    }
+
+    resize() {
+      if (!this.gl) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
+      const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
+      if (this.canvas.width !== w || this.canvas.height !== h) {
+        this.canvas.width = w;
+        this.canvas.height = h;
+      }
+    }
+
+    _pan(dx, dy) {
+      const scale = this.cam.distance * 0.0018;
+      const isTopDown = (state.cameraMode === "topdown" || state.followMode === "topdown");
+      const yaw = isTopDown ? -Math.PI * 0.5 : this.cam.yaw;
+      const sinY = Math.sin(yaw);
+      const cosY = Math.cos(yaw);
+      // Right vector in XY plane
+      const rx = -sinY;
+      const ry = cosY;
+      // Forward vector in XY plane
+      const fx = -cosY;
+      const fy = -sinY;
+      this.cam.target[0] += (-dx * rx + dy * fx) * scale;
+      this.cam.target[1] += (-dx * ry + dy * fy) * scale;
+    }
+
+    _orbit(dx, dy) {
+      if (state.cameraMode === "topdown" || state.followMode === "topdown") {
+        this._pan(dx, dy);
+        return;
+      }
+      this.cam.yaw -= dx * 0.006;
+      this.cam.pitch = Math.max(-1.45, Math.min(1.55, this.cam.pitch + dy * 0.006));
+    }
+
+    _zoom(factor) {
+      this.cam.distance = Math.max(1.5, Math.min(400, this.cam.distance * factor));
+    }
+
+    _bindInteractions() {
+      const c = this.canvas;
+      let dragging = false;
+      let mode = "orbit";
+      let lastX = 0, lastY = 0;
+
+      c.addEventListener("contextmenu", (e) => e.preventDefault());
+
+      c.addEventListener("mousedown", (e) => {
+        dragging = true;
+        lastX = e.clientX;
+        lastY = e.clientY;
+        mode = (e.button === 2 || e.button === 1 || e.shiftKey) ? "pan" : "orbit";
+      });
+
+      window.addEventListener("mousemove", (e) => {
+        if (!dragging) return;
+        const dx = e.clientX - lastX;
+        const dy = e.clientY - lastY;
+        lastX = e.clientX;
+        lastY = e.clientY;
+        if (mode === "pan") {
+          this._pan(dx, dy);
+        } else {
+          this._orbit(dx, dy);
+        }
+      });
+
+      window.addEventListener("mouseup", () => { dragging = false; });
+
+      c.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        this._zoom(e.deltaY > 0 ? 1.12 : 0.89);
+      }, { passive: false });
+
+      // Touch support (smartphones / tablets)
+      let lastTouchDist = 0;
+      let lastTouchCenter = null;
+
+      c.addEventListener("touchstart", (e) => {
+        e.preventDefault();
+        if (e.touches.length === 1) {
+          lastX = e.touches[0].clientX;
+          lastY = e.touches[0].clientY;
+        } else if (e.touches.length === 2) {
+          const t0 = e.touches[0], t1 = e.touches[1];
+          lastTouchDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+          lastTouchCenter = [(t0.clientX + t1.clientX) / 2, (t0.clientY + t1.clientY) / 2];
+        }
+      }, { passive: false });
+
+      c.addEventListener("touchmove", (e) => {
+        e.preventDefault();
+        if (e.touches.length === 1) {
+          const dx = e.touches[0].clientX - lastX;
+          const dy = e.touches[0].clientY - lastY;
+          lastX = e.touches[0].clientX;
+          lastY = e.touches[0].clientY;
+          this._orbit(dx, dy);
+        } else if (e.touches.length === 2) {
+          const t0 = e.touches[0], t1 = e.touches[1];
+          const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+          const center = [(t0.clientX + t1.clientX) / 2, (t0.clientY + t1.clientY) / 2];
+          if (lastTouchDist > 0) {
+            this._zoom(lastTouchDist / Math.max(1, dist));
+          }
+          if (lastTouchCenter) {
+            this._pan(center[0] - lastTouchCenter[0], center[1] - lastTouchCenter[1]);
+          }
+          lastTouchDist = dist;
+          lastTouchCenter = center;
+        }
+      }, { passive: false });
+
+      c.addEventListener("touchend", () => {
+        lastTouchDist = 0;
+        lastTouchCenter = null;
+      });
+    }
+
+    render() {
+      if (!this.gl || this.canvas.clientWidth === 0 || this.canvas.clientHeight === 0) return;
+      this.resize();
+      const gl = this.gl;
+
+      if (state.hasPose && (state.followMode === "lookat" || state.followMode === "topdown")) {
+        this.cam.target[0] = state.robotPos[0];
+        this.cam.target[1] = state.robotPos[1];
+        this.cam.target[2] = state.robotPos[2];
+      }
+
+      const isTopDown = (state.cameraMode === "topdown" || state.followMode === "topdown");
+      const pitch = isTopDown ? Math.PI * 0.495 : this.cam.pitch;
+      const yaw = isTopDown ? -Math.PI * 0.5 : this.cam.yaw;
+
+      const cosP = Math.cos(pitch);
+      const eye = [
+        this.cam.target[0] + this.cam.distance * cosP * Math.cos(yaw),
+        this.cam.target[1] + this.cam.distance * cosP * Math.sin(yaw),
+        this.cam.target[2] + this.cam.distance * Math.sin(pitch),
+      ];
+
+      const aspect = this.canvas.width / Math.max(1, this.canvas.height);
+      const proj = mat4Perspective(Math.PI / 3.2, aspect, 0.1, 1000.0);
+      const view = mat4LookAt(eye, this.cam.target, [0, 0, 1]);
+      const vp = mat4Multiply(proj, view);
+
+      gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+      gl.clearColor(0.06, 0.075, 0.10, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.DEPTH_TEST);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+      // 1. Ground Reference Grid
+      if (state.layers.floor) {
+        this._drawColoredLines(this.buffers.floor, vp, 1.0);
+      }
+
+      // 2. 2D OccupancyGrid Plane in 3D
+      if (this.mode === "global" && state.layers.grid2d && this.buffers.quad.hasData) {
+        this._drawGridQuad(vp, 0.65);
+      }
+
+      // 3. Point Clouds
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const ptSz = state.pointSize * dpr;
+
+      if (this.mode === "global") {
+        if (state.layers.global && this.buffers.global.count > 0) {
+          this._drawPoints(this.buffers.global, vp, ptSz, 1, [1, 1, 1, 1]);
+        }
+        if (state.layers.local && this.buffers.local.count > 0) {
+          this._drawPoints(this.buffers.local, vp, ptSz, 0, [0.18, 0.52, 1.0, 1.0]);
+        }
+        if (state.layers.current && this.buffers.current.count > 0) {
+          this._drawPoints(this.buffers.current, vp, ptSz * 1.15, 0, [1.0, 1.0, 1.0, 1.0]);
+        }
+      } else {
+        // Local Map dedicated view
+        if (this.buffers.local.count > 0) {
+          this._drawPoints(this.buffers.local, vp, ptSz * 1.1, 0, [0.18, 0.52, 1.0, 1.0]);
+        }
+        if (state.layers.current && this.buffers.current.count > 0) {
+          this._drawPoints(this.buffers.current, vp, ptSz * 1.15, 0, [1.0, 1.0, 1.0, 0.9]);
+        }
+      }
+
+      // 4. Optimized Path
+      if (this.mode === "global" && state.layers.path && this.buffers.path.count >= 2) {
+        this._drawFlatLineStrip(this.buffers.path, vp, [0.15, 0.95, 0.45, 1.0]);
+      }
+
+      // 5. Coordinate Axes (map origin, robot map pose, robot odom pose)
+      if (state.layers.axes) {
+        this._drawColoredLines(this.buffers.axes, vp, 0.85);
+        if (state.hasPose) {
+          const mvpMap = mat4Multiply(vp, state.mapPose);
+          this._drawColoredLines(this.buffers.axes, mvpMap, 1.0);
+        }
+        if (this.mode === "global" && state.hasOdom) {
+          const mvpOdom = mat4Multiply(vp, mat4Scale(state.odomPose, 0.6));
+          this._drawColoredLines(this.buffers.axes, mvpOdom, 0.45);
+        }
+      }
+    }
+
+    _drawPoints(buf, mvp, pointSize, colorMode, flatColor) {
+      const gl = this.gl;
+      const p = this.progPoints;
+      gl.useProgram(p);
+      gl.uniformMatrix4fv(gl.getUniformLocation(p, "u_mvp"), false, mvp);
+      gl.uniform1f(gl.getUniformLocation(p, "u_pointSize"), pointSize);
+      gl.uniform1i(gl.getUniformLocation(p, "u_colorMode"), colorMode);
+      gl.uniform4fv(gl.getUniformLocation(p, "u_flatColor"), flatColor);
+      gl.uniform1f(gl.getUniformLocation(p, "u_zMin"), state.zMin);
+      gl.uniform1f(gl.getUniformLocation(p, "u_zMax"), state.zMax);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf.vbo);
+      const loc = gl.getAttribLocation(p, "a_pos");
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
+      gl.drawArrays(gl.POINTS, 0, buf.count);
+      gl.disableVertexAttribArray(loc);
+    }
+
+    _drawColoredLines(buf, mvp, alpha) {
+      const gl = this.gl;
+      const p = this.progLines;
+      gl.useProgram(p);
+      gl.uniformMatrix4fv(gl.getUniformLocation(p, "u_mvp"), false, mvp);
+      gl.uniform1f(gl.getUniformLocation(p, "u_alpha"), alpha);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf.vbo);
+      const posLoc = gl.getAttribLocation(p, "a_pos");
+      const colLoc = gl.getAttribLocation(p, "a_col");
+      gl.enableVertexAttribArray(posLoc);
+      gl.enableVertexAttribArray(colLoc);
+      gl.vertexAttribPointer(posLoc, 3, gl.FLOAT, false, 28, 0);
+      gl.vertexAttribPointer(colLoc, 4, gl.FLOAT, false, 28, 12);
+      gl.drawArrays(gl.LINES, 0, buf.count);
+      gl.disableVertexAttribArray(posLoc);
+      gl.disableVertexAttribArray(colLoc);
+    }
+
+    _drawFlatLineStrip(buf, mvp, color) {
+      const gl = this.gl;
+      const p = this.progFlatLine;
+      gl.useProgram(p);
+      gl.uniformMatrix4fv(gl.getUniformLocation(p, "u_mvp"), false, mvp);
+      gl.uniform4fv(gl.getUniformLocation(p, "u_color"), color);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf.vbo);
+      const loc = gl.getAttribLocation(p, "a_pos");
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
+      gl.drawArrays(gl.LINE_STRIP, 0, buf.count);
+      gl.disableVertexAttribArray(loc);
+    }
+
+    _drawGridQuad(mvp, alpha) {
+      const gl = this.gl;
+      const p = this.progQuad;
+      gl.useProgram(p);
+      gl.uniformMatrix4fv(gl.getUniformLocation(p, "u_mvp"), false, mvp);
+      gl.uniform1f(gl.getUniformLocation(p, "u_alpha"), alpha);
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.buffers.quad.tex);
+      gl.uniform1i(gl.getUniformLocation(p, "u_tex"), 0);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers.quad.vbo);
+      const posLoc = gl.getAttribLocation(p, "a_pos");
+      const uvLoc = gl.getAttribLocation(p, "a_uv");
+      gl.enableVertexAttribArray(posLoc);
+      gl.enableVertexAttribArray(uvLoc);
+      gl.vertexAttribPointer(posLoc, 3, gl.FLOAT, false, 20, 0);
+      gl.vertexAttribPointer(uvLoc, 2, gl.FLOAT, false, 20, 12);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.disableVertexAttribArray(posLoc);
+      gl.disableVertexAttribArray(uvLoc);
+    }
+  }
+
+  // =========================================================================
+  // 5. Interactive 2D Occupancy Grid Renderer (Pan/Zoom + Path + Robot Arrow)
+  // =========================================================================
+  class GridMap2D {
+    constructor(canvas) {
+      this.canvas = canvas;
+      this.ctx = canvas.getContext("2d");
+      this.offscreen = document.createElement("canvas");
+      this.offCtx = this.offscreen.getContext("2d");
+      this.meta = null;
+      this.scale = 1.0;
+      this.offsetX = 0;
+      this.offsetY = 0;
+      this.initializedView = false;
+      this._bindInteractions();
+    }
+
+    updateMap(meta, rgbaBottomUp) {
+      this.meta = meta;
+      this.offscreen.width = meta.width;
+      this.offscreen.height = meta.height;
+      const imgData = this.offCtx.createImageData(meta.width, meta.height);
+      // Flip vertically so canvas top is +Y world
+      const rowBytes = meta.width * 4;
+      for (let y = 0; y < meta.height; y++) {
+        const srcRow = (meta.height - 1 - y) * rowBytes;
+        const dstRow = y * rowBytes;
+        imgData.data.set(rgbaBottomUp.subarray(srcRow, srcRow + rowBytes), dstRow);
+      }
+      this.offCtx.putImageData(imgData, 0, 0);
+
+      document.getElementById("grid-info").textContent =
+        `Size: ${meta.width}x${meta.height} | Res: ${meta.resolution.toFixed(3)} m/px | Origin: (${meta.originX.toFixed(2)}, ${meta.originY.toFixed(2)})`;
+
+      if (!this.initializedView) {
+        this.fitToView();
+        this.initializedView = true;
+      }
+    }
+
+    resize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
+      const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
+      if (this.canvas.width !== w || this.canvas.height !== h) {
+        this.canvas.width = w;
+        this.canvas.height = h;
+      }
+    }
+
+    fitToView() {
+      this.resize();
+      if (!this.meta) return;
+      const pad = 24;
+      const sx = (this.canvas.width - pad * 2) / this.meta.width;
+      const sy = (this.canvas.height - pad * 2) / this.meta.height;
+      this.scale = Math.max(0.1, Math.min(sx, sy));
+      this.offsetX = (this.canvas.width - this.meta.width * this.scale) * 0.5;
+      this.offsetY = (this.canvas.height - this.meta.height * this.scale) * 0.5;
+    }
+
+    worldToCanvas(wx, wy) {
+      const gx = (wx - this.meta.originX) / this.meta.resolution;
+      const gy = this.meta.height - (wy - this.meta.originY) / this.meta.resolution;
+      return [this.offsetX + gx * this.scale, this.offsetY + gy * this.scale];
+    }
+
+    render() {
+      if (this.canvas.clientWidth === 0 || this.canvas.clientHeight === 0) return;
+      this.resize();
+      const ctx = this.ctx;
+      ctx.fillStyle = "#161b24";
+      ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+
+      if (!this.meta) return;
+
+      ctx.save();
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(this.offscreen, this.offsetX, this.offsetY, this.meta.width * this.scale, this.meta.height * this.scale);
+      ctx.restore();
+
+      // Overlay Optimized Path
+      if (state.pathData && state.pathData.length >= 6) {
+        ctx.beginPath();
+        for (let i = 0; i < state.pathData.length; i += 3) {
+          const [cx, cy] = this.worldToCanvas(state.pathData[i], state.pathData[i + 1]);
+          if (i === 0) ctx.moveTo(cx, cy);
+          else ctx.lineTo(cx, cy);
+        }
+        ctx.strokeStyle = "#22ee66";
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+      }
+
+      // Overlay Robot Position & Heading Arrow
+      if (state.hasPose) {
+        const [rx, ry] = this.worldToCanvas(state.robotPos[0], state.robotPos[1]);
+        const yaw = state.robotYaw;
+        ctx.save();
+        ctx.translate(rx, ry);
+        ctx.rotate(-yaw); // canvas Y is downward
+        ctx.fillStyle = "#ef4444";
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(12, 0);
+        ctx.lineTo(-8, -7);
+        ctx.lineTo(-4, 0);
+        ctx.lineTo(-8, 7);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    _bindInteractions() {
+      const c = this.canvas;
+      let dragging = false;
+      let lastX = 0, lastY = 0;
+
+      c.addEventListener("mousedown", (e) => {
+        dragging = true;
+        lastX = e.clientX;
+        lastY = e.clientY;
+      });
+      window.addEventListener("mousemove", (e) => {
+        if (!dragging) return;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        this.offsetX += (e.clientX - lastX) * dpr;
+        this.offsetY += (e.clientY - lastY) * dpr;
+        lastX = e.clientX;
+        lastY = e.clientY;
+      });
+      window.addEventListener("mouseup", () => { dragging = false; });
+
+      c.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        const rect = c.getBoundingClientRect();
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const mx = (e.clientX - rect.left) * dpr;
+        const my = (e.clientY - rect.top) * dpr;
+        const factor = e.deltaY > 0 ? 0.88 : 1.14;
+        this.offsetX = mx - (mx - this.offsetX) * factor;
+        this.offsetY = my - (my - this.offsetY) * factor;
+        this.scale = Math.max(0.1, Math.min(50, this.scale * factor));
+      }, { passive: false });
+
+      // Touch pan & pinch zoom
+      let lastTouchDist = 0;
+      c.addEventListener("touchstart", (e) => {
+        e.preventDefault();
+        if (e.touches.length === 1) {
+          lastX = e.touches[0].clientX;
+          lastY = e.touches[0].clientY;
+        } else if (e.touches.length === 2) {
+          const t0 = e.touches[0], t1 = e.touches[1];
+          lastTouchDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+          lastX = (t0.clientX + t1.clientX) / 2;
+          lastY = (t0.clientY + t1.clientY) / 2;
+        }
+      }, { passive: false });
+
+      c.addEventListener("touchmove", (e) => {
+        e.preventDefault();
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        if (e.touches.length === 1) {
+          this.offsetX += (e.touches[0].clientX - lastX) * dpr;
+          this.offsetY += (e.touches[0].clientY - lastY) * dpr;
+          lastX = e.touches[0].clientX;
+          lastY = e.touches[0].clientY;
+        } else if (e.touches.length === 2) {
+          const t0 = e.touches[0], t1 = e.touches[1];
+          const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+          const cx = (t0.clientX + t1.clientX) / 2;
+          const cy = (t0.clientY + t1.clientY) / 2;
+          this.offsetX += (cx - lastX) * dpr;
+          this.offsetY += (cy - lastY) * dpr;
+          if (lastTouchDist > 0) {
+            const rect = c.getBoundingClientRect();
+            const mx = (cx - rect.left) * dpr;
+            const my = (cy - rect.top) * dpr;
+            const factor = dist / lastTouchDist;
+            this.offsetX = mx - (mx - this.offsetX) * factor;
+            this.offsetY = my - (my - this.offsetY) * factor;
+            this.scale = Math.max(0.1, Math.min(50, this.scale * factor));
+          }
+          lastTouchDist = dist;
+          lastX = cx;
+          lastY = cy;
+        }
+      }, { passive: false });
+
+      c.addEventListener("touchend", () => { lastTouchDist = 0; });
+    }
+  }
+
+  // =========================================================================
+  // 6. Initialize Scenes & Top Bar UI
+  // =========================================================================
+  const globalScene = new SlamScene3D(document.getElementById("canvas-global"), "global");
+  const localScene  = new SlamScene3D(document.getElementById("canvas-local"), "local");
+  const grid2d      = new GridMap2D(document.getElementById("canvas-grid2d"));
+
+  function buildViewTabs() {
+    const nav = document.getElementById("view-tabs");
+    nav.innerHTML = "";
+    for (const tab of VIEW_TABS) {
+      const btn = document.createElement("button");
+      btn.className = "view-tab" + (tab.id === state.activeTab ? " active" : "");
+      btn.dataset.tabId = tab.id;
+      btn.textContent = tab.label;
+      btn.addEventListener("click", () => switchTab(tab.id));
+      nav.appendChild(btn);
+    }
+  }
+
+  function switchTab(tabId) {
+    const tab = VIEW_TABS.find((t) => t.id === tabId);
+    if (!tab) return;
+    state.activeTab = tabId;
+
+    document.querySelectorAll(".view-tab").forEach((el) => {
+      el.classList.toggle("active", el.dataset.tabId === tabId);
+    });
+    document.querySelectorAll(".view-pane").forEach((el) => {
+      el.classList.toggle("active", el.id === tab.pane);
+    });
+    if (tab.layout) {
+      document.getElementById("viewport-grid").dataset.layout = tab.layout;
+    }
+    if (tab.id === "logs") {
+      document.getElementById("log-drawer").classList.remove("open");
+      refreshClientButtons();
+      renderLogsFull();
+    }
+    resizeAllCanvases();
+  }
+
+  function buildClientButtons() {
+    const box = document.getElementById("client-actions");
+    box.innerHTML = "";
+    for (const def of CLIENT_TOP_BUTTONS) {
+      const btn = document.createElement("button");
+      btn.id = def.id;
+      btn.className = "tab-action-btn" + (def.style ? " " + def.style : "");
+      btn.textContent = def.label();
+      btn.addEventListener("click", def.onClick);
+      box.appendChild(btn);
+    }
+    refreshClientButtons();
+  }
+
+  function refreshClientButtons() {
+    for (const def of CLIENT_TOP_BUTTONS) {
+      const btn = document.getElementById(def.id);
+      if (!btn) continue;
+      btn.textContent = def.label();
+      if (def.isActive) {
+        btn.classList.toggle("active", Boolean(def.isActive()));
+      }
+    }
+  }
+
+  function buildServerActionButtons(actions) {
+    state.serverActions = actions || [];
+    const box = document.getElementById("server-actions");
+    box.innerHTML = "";
+    for (const act of state.serverActions) {
+      const btn = document.createElement("button");
+      btn.className = "tab-action-btn" + (act.style && act.style !== "default" ? " " + act.style : "");
+      btn.dataset.actionId = act.id;
+      btn.textContent = act.label;
+      btn.addEventListener("click", () => {
+        btn.disabled = true;
+        sendServerAction(act.id, {});
+        setTimeout(() => { btn.disabled = false; }, 10000);
+      });
+      box.appendChild(btn);
+    }
+  }
+
+  function setFollowMode(mode) {
+    state.followMode = mode;
+    document.getElementById("ctrl-follow").value = mode;
+    refreshClientButtons();
+  }
+
+  function resizeAllCanvases() {
+    globalScene.resize();
+    localScene.resize();
+    grid2d.resize();
+  }
+
+  window.addEventListener("resize", resizeAllCanvases);
+
+  // =========================================================================
+  // 7. Control Panel & Log UI Bindings
+  // =========================================================================
+  document.getElementById("btn-close-controls").addEventListener("click", () => {
+    document.getElementById("controls-panel").classList.add("hidden");
+    refreshClientButtons();
+  });
+
+  document.getElementById("ctrl-follow").addEventListener("change", (e) => setFollowMode(e.target.value));
+  document.getElementById("ctrl-camera").addEventListener("change", (e) => {
+    state.cameraMode = e.target.value;
+  });
+
+  document.getElementById("ctrl-point-size").addEventListener("input", (e) => {
+    state.pointSize = parseFloat(e.target.value);
+    document.getElementById("val-point-size").textContent = state.pointSize.toFixed(1);
+  });
+
+  function syncZRange() {
+    const zMin = parseFloat(document.getElementById("ctrl-z-min").value);
+    const zMax = parseFloat(document.getElementById("ctrl-z-max").value);
+    if (Number.isFinite(zMin) && Number.isFinite(zMax) && zMax > zMin) {
+      state.zMin = zMin;
+      state.zMax = zMax;
+      document.getElementById("val-z-range").textContent = `${zMin.toFixed(1)} ~ ${zMax.toFixed(1)}`;
+    }
+  }
+  document.getElementById("ctrl-z-min").addEventListener("change", syncZRange);
+  document.getElementById("ctrl-z-max").addEventListener("change", syncZRange);
+
+  const layerMap = [
+    ["layer-global",  "global"],
+    ["layer-local",   "local"],
+    ["layer-current", "current"],
+    ["layer-path",    "path"],
+    ["layer-grid2d",  "grid2d"],
+    ["layer-floor",   "floor"],
+    ["layer-axes",    "axes"],
+  ];
+  for (const [elId, key] of layerMap) {
+    document.getElementById(elId).addEventListener("change", (e) => {
+      state.layers[key] = e.target.checked;
+    });
+  }
+
+  document.getElementById("btn-grid-fit").addEventListener("click", () => grid2d.fitToView());
+
+  // Logs controls
+  document.querySelectorAll("#log-filters-full .filter-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      state.logFilterLevel = chip.dataset.level;
+      document.querySelectorAll("#log-filters-full .filter-chip").forEach((c) => c.classList.toggle("active", c === chip));
+      renderLogsFull();
+    });
+  });
+
+  document.getElementById("log-search").addEventListener("input", (e) => {
+    state.logSearch = e.target.value.toLowerCase();
+    renderLogsFull();
+  });
+
+  function clearLogs() {
+    state.logs = [];
+    document.getElementById("log-list-full").innerHTML = "";
+    document.getElementById("log-list-drawer").innerHTML = "";
+  }
+  document.getElementById("btn-log-clear").addEventListener("click", clearLogs);
+  document.getElementById("btn-drawer-clear").addEventListener("click", clearLogs);
+  document.getElementById("btn-drawer-close").addEventListener("click", () => {
+    document.getElementById("log-drawer").classList.remove("open");
+    refreshClientButtons();
+    resizeAllCanvases();
+  });
+
+  function formatLogElement(entry) {
+    const div = document.createElement("div");
+    div.className = "log-line " + (entry.level || "INFO");
+    div.textContent = `[${entry.level}] [${entry.node}] ${entry.msg}`;
+    return div;
+  }
+
+  function matchesLogFilter(entry) {
+    if (state.logFilterLevel !== "ALL") {
+      if (state.logFilterLevel === "ERROR") {
+        if (entry.level !== "ERROR" && entry.level !== "FATAL") return false;
+      } else if (entry.level !== state.logFilterLevel) {
+        return false;
+      }
+    }
+    if (state.logSearch) {
+      const hay = `${entry.level} ${entry.node} ${entry.msg}`.toLowerCase();
+      if (!hay.includes(state.logSearch)) return false;
+    }
+    return true;
+  }
+
+  function appendLog(entry) {
+    state.logs.push(entry);
+    if (state.logs.length > 1000) state.logs.shift();
+
+    const fullBox = document.getElementById("log-list-full");
+    if (matchesLogFilter(entry)) {
+      fullBox.appendChild(formatLogElement(entry));
+      if (fullBox.childElementCount > 1000) fullBox.removeChild(fullBox.firstChild);
+      if (document.getElementById("log-autoscroll").checked) {
+        fullBox.scrollTop = fullBox.scrollHeight;
+      }
+    }
+
+    const drawerBox = document.getElementById("log-list-drawer");
+    drawerBox.appendChild(formatLogElement(entry));
+    if (drawerBox.childElementCount > 300) drawerBox.removeChild(drawerBox.firstChild);
+    drawerBox.scrollTop = drawerBox.scrollHeight;
+  }
+
+  function renderLogsFull() {
+    const fullBox = document.getElementById("log-list-full");
+    fullBox.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    for (const entry of state.logs) {
+      if (matchesLogFilter(entry)) frag.appendChild(formatLogElement(entry));
+    }
+    fullBox.appendChild(frag);
+    if (document.getElementById("log-autoscroll").checked) {
+      fullBox.scrollTop = fullBox.scrollHeight;
+    }
+  }
+
+  function showToast(message, kind = "info") {
+    const container = document.getElementById("toast-container");
+    const el = document.createElement("div");
+    el.className = "toast " + kind;
+    el.textContent = message;
+    container.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = "0";
+      el.style.transition = "opacity 0.3s";
+      setTimeout(() => el.remove(), 300);
+    }, 4500);
+  }
+
+  // =========================================================================
+  // 8. WebSocket Binary + JSON Client with Auto-Reconnect
+  // =========================================================================
+  let ws = null;
+  let reconnectTimer = null;
+
+  function setConnStatus(status) {
+    const dot = document.getElementById("conn-dot");
+    const label = document.getElementById("conn-label");
+    dot.className = "status-dot " + status;
+    if (status === "connected") {
+      label.textContent = `${location.host}`;
+    } else if (status === "disconnected") {
+      label.textContent = "Reconnecting...";
+    } else {
+      label.textContent = "Connecting...";
+    }
+  }
+
+  function sendServerAction(id, payload = {}) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      showToast("Not connected to server.", "error");
+      return;
+    }
+    ws.send(JSON.stringify({ type: "action", id, payload }));
+  }
+
+  function handleBinaryFrame(buf) {
+    if (buf.byteLength < 8) return;
+    const view = new DataView(buf);
+    const msgType = view.getUint8(0);
+
+    if (msgType === BIN_TYPE.GRID_MAP) {
+      if (buf.byteLength < 28) return;
+      const width = view.getUint32(4, true);
+      const height = view.getUint32(8, true);
+      const resolution = view.getFloat32(12, true);
+      const originX = view.getFloat32(16, true);
+      const originY = view.getFloat32(20, true);
+      const originZ = view.getFloat32(24, true);
+      const cellCount = width * height;
+      if (buf.byteLength < 28 + cellCount) return;
+
+      const cells = new Int8Array(buf, 28, cellCount);
+      const rgba = new Uint8Array(cellCount * 4);
+      for (let i = 0; i < cellCount; i++) {
+        const val = cells[i];
+        let c = 127, a = 180;
+        if (val === -1) {
+          c = 90; a = 90;
+        } else if (val === 0) {
+          c = 235; a = 210;
+        } else if (val >= 100) {
+          c = 10; a = 255;
+        } else {
+          c = Math.max(0, Math.min(255, 255 - Math.floor((val * 255) / 100)));
+          a = 230;
+        }
+        const o = i * 4;
+        rgba[o] = c; rgba[o + 1] = c; rgba[o + 2] = c; rgba[o + 3] = a;
+      }
+
+      const meta = { width, height, resolution, originX, originY, originZ };
+      state.gridMeta = meta;
+      globalScene.uploadGridTexture(meta, rgba);
+      grid2d.updateMap(meta, rgba);
+      return;
+    }
+
+    const count = view.getUint32(4, true);
+    if (buf.byteLength < 8 + count * 12) return;
+    const floats = new Float32Array(buf, 8, count * 3);
+
+    switch (msgType) {
+      case BIN_TYPE.GLOBAL_MAP:
+        state.counts.global = count;
+        globalScene.uploadFloat32("global", floats, count);
+        break;
+      case BIN_TYPE.LOCAL_MAP:
+        state.counts.local = count;
+        globalScene.uploadFloat32("local", floats, count);
+        localScene.uploadFloat32("local", floats, count);
+        break;
+      case BIN_TYPE.CURRENT_CLOUD:
+        state.counts.current = count;
+        globalScene.uploadFloat32("current", floats, count);
+        localScene.uploadFloat32("current", floats, count);
+        break;
+      case BIN_TYPE.PATH:
+        state.counts.path = count;
+        state.pathData = new Float32Array(floats);
+        globalScene.uploadFloat32("path", floats, count);
+        break;
+    }
+  }
+
+  function handleTextFrame(text) {
+    let msg;
+    try {
+      msg = JSON.parse(text);
+    } catch {
+      return;
+    }
+
+    switch (msg.type) {
+      case "actions":
+        buildServerActionButtons(msg.actions);
+        break;
+      case "pose":
+        state.hasPose = Boolean(msg.has_pose);
+        state.hasOdom = Boolean(msg.has_odom);
+        state.tfSource = msg.source || "waiting...";
+        if (Array.isArray(msg.map_pose) && msg.map_pose.length === 16) {
+          state.mapPose = new Float32Array(msg.map_pose);
+          state.robotPos = [state.mapPose[12], state.mapPose[13], state.mapPose[14]];
+          state.robotYaw = Math.atan2(state.mapPose[1], state.mapPose[0]);
+        }
+        if (Array.isArray(msg.odom_pose) && msg.odom_pose.length === 16) {
+          state.odomPose = new Float32Array(msg.odom_pose);
+        }
+        if (msg.counts) {
+          state.counts = msg.counts;
+        }
+        if (typeof msg.clients === "number") {
+          state.clients = msg.clients;
+        }
+        updateTelemetryHud();
+        break;
+      case "log":
+        appendLog(msg);
+        break;
+      case "log_history":
+        clearLogs();
+        if (Array.isArray(msg.logs)) {
+          for (const e of msg.logs) appendLog(e);
+        }
+        break;
+      case "action_result": {
+        const btn = document.querySelector(`[data-action-id="${msg.id}"]`);
+        if (btn) btn.disabled = false;
+        showToast(msg.message || (msg.success ? "Action succeeded" : "Action failed"), msg.success ? "success" : "error");
+        break;
+      }
+    }
+  }
+
+  function updateTelemetryHud() {
+    document.getElementById("stat-tf").textContent = state.tfSource;
+    document.getElementById("stat-pos").textContent =
+      `${state.robotPos[0].toFixed(2)}, ${state.robotPos[1].toFixed(2)}, ${state.robotPos[2].toFixed(2)}`;
+    document.getElementById("stat-yaw").textContent = `${((state.robotYaw * 180) / Math.PI).toFixed(1)}°`;
+    document.getElementById("stat-pts").textContent =
+      `G:${state.counts.global} / L:${state.counts.local} / C:${state.counts.current}`;
+  }
+
+  function connectWebSocket() {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const url = `${proto}//${location.host}/ws`;
+    setConnStatus("connecting");
+
+    ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
+
+    ws.onopen = () => setConnStatus("connected");
+    ws.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer) {
+        handleBinaryFrame(ev.data);
+      } else if (typeof ev.data === "string") {
+        handleTextFrame(ev.data);
+      }
+    };
+    ws.onerror = () => ws.close();
+    ws.onclose = () => {
+      setConnStatus("disconnected");
+      reconnectTimer = setTimeout(connectWebSocket, 1500);
+    };
+  }
+
+  // =========================================================================
+  // 9. Animation Loop
+  // =========================================================================
+  let frameCount = 0;
+  let lastFpsTime = performance.now();
+
+  function tick(now) {
+    if (state.activeTab === "global") {
+      globalScene.render();
+    } else if (state.activeTab === "local") {
+      localScene.render();
+    } else if (state.activeTab === "split") {
+      globalScene.render();
+      localScene.render();
+    } else if (state.activeTab === "grid") {
+      grid2d.render();
+    }
+
+    frameCount++;
+    if (now - lastFpsTime >= 1000) {
+      const fps = Math.round((frameCount * 1000) / (now - lastFpsTime));
+      document.getElementById("stat-fps").textContent = `${fps} fps (${state.clients} cl)`;
+      frameCount = 0;
+      lastFpsTime = now;
+    }
+
+    requestAnimationFrame(tick);
+  }
+
+  // Boot
+  buildViewTabs();
+  buildClientButtons();
+  // On small screens, hide control panel by default to maximize 3D space
+  if (window.innerWidth < 800) {
+    document.getElementById("controls-panel").classList.add("hidden");
+    refreshClientButtons();
+  }
+  connectWebSocket();
+  requestAnimationFrame(tick);
+})();
