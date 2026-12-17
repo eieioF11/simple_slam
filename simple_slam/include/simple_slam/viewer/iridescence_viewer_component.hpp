@@ -27,6 +27,7 @@
 #include <glk/primitives/primitives.hpp>
 #include <glk/texture.hpp>
 #include <glk/thin_lines.hpp>
+#include <guik/camera/static_camera_control.hpp>
 #include <guik/viewer/light_viewer.hpp>
 #include <imgui.h>
 #include <spdlog/sinks/base_sink.h>
@@ -229,10 +230,75 @@ namespace simple_slam {
       auto viewer           = guik::LightViewer::instance();
       auto local_map_viewer = viewer->sub_viewer("Local Map");
 
-      float point_scale = 0.3f;
+      const char* camera_modes[] = {"Orbit (XY)", "Orbit (XZ)", "TopDown", "Arcball", "FPS (WASD)"};
+      int current_camera_mode    = 0;
+
+      const char* follow_modes[] = {"Off", "lookat()", "Static (TopDown)"};
+      int current_follow_mode    = 1;
+      int prev_follow_mode       = current_follow_mode;
+
+      float point_scale       = 0.3f;
+      float global_cam_height = 40.0f;
+      float local_cam_height  = 20.0f;
+
+      Eigen::Vector3f last_center_pos = Eigen::Vector3f::Zero();
+      std::string pose_source_status  = "waiting...";
+      size_t global_pt_count          = 0;
+      size_t local_pt_count           = 0;
+      int tf_warn_cnt                 = 0;
+
+      auto apply_camera_mode = [&](int mode) {
+        switch (mode) {
+          case 0:
+            viewer->use_orbit_camera_control();
+            local_map_viewer->use_orbit_camera_control();
+            break;
+          case 1:
+            viewer->use_orbit_camera_control_xz();
+            local_map_viewer->use_orbit_camera_control_xz();
+            break;
+          case 2:
+            viewer->use_topdown_camera_control();
+            local_map_viewer->use_topdown_camera_control();
+            break;
+          case 3:
+            viewer->use_arcball_camera_control();
+            local_map_viewer->use_arcball_camera_control();
+            break;
+          case 4:
+            viewer->use_fps_camera_control();
+            local_map_viewer->use_fps_camera_control();
+            break;
+        }
+      };
+
+      apply_camera_mode(current_camera_mode);
+
       viewer->register_ui_callback("ui_callback", [&]() {
-        ImGui::DragFloat("Point Scale", &point_scale, 0.5f, 0.01f, 1.0f);
+        ImGui::DragFloat("Point Scale", &point_scale, 0.05f, 0.01f, 1.0f);
         ImGui::Separator();
+
+        ImGui::Combo("Follow Mode", &current_follow_mode, follow_modes, IM_ARRAYSIZE(follow_modes));
+        if (current_follow_mode == 2) {
+          ImGui::DragFloat("Global Height", &global_cam_height, 1.0f, 5.0f, 200.0f);
+          ImGui::DragFloat("Local Height", &local_cam_height, 1.0f, 5.0f, 100.0f);
+        }
+        if (prev_follow_mode == 2 && current_follow_mode != 2) {
+          apply_camera_mode(current_camera_mode);
+        }
+        prev_follow_mode = current_follow_mode;
+
+        if (ImGui::Combo("Camera Mode", &current_camera_mode, camera_modes, IM_ARRAYSIZE(camera_modes))) {
+          if (current_follow_mode != 2) {
+            apply_camera_mode(current_camera_mode);
+          }
+        }
+
+        ImGui::Text("TF: %s", pose_source_status.c_str());
+        ImGui::Text("Pos: (%.2f, %.2f, %.2f)", last_center_pos.x(), last_center_pos.y(), last_center_pos.z());
+        ImGui::Text("Pts G:%zu / L:%zu", global_pt_count, local_pt_count);
+        ImGui::Separator();
+
         if (ImGui::Button("Save Map to PCD")) {
           if (save_map_client_->service_is_ready()) {
             auto req = std::make_shared<std_srvs::srv::Trigger::Request>();
@@ -275,7 +341,6 @@ namespace simple_slam {
         std::vector<Eigen::Vector3f> render_global_points;
         std::vector<Eigen::Vector3f> render_local_points;
         std::vector<Eigen::Vector3f> render_current_points;
-        std::vector<Eigen::Vector3f> render_grid_points;
         nav_msgs::msg::Path::SharedPtr render_path;
         MapImageData render_grid_image;
         bool do_grid_image_update = false;
@@ -313,20 +378,21 @@ namespace simple_slam {
           }
         }
 
-        // map -> odom のTFを取得して、odomフレーム基準の点群をmapフレーム基準に補正して描画する
         Eigen::Matrix4f map_to_odom = Eigen::Matrix4f::Identity();
         try {
           geometry_msgs::msg::TransformStamped t = tf_buffer_->lookupTransform("map", "odom", tf2::TimePointZero);
           map_to_odom                            = tf2::transformToEigen(t.transform).matrix().cast<float>();
-        } catch (const tf2::TransformException& ex) {
+        } catch (const tf2::TransformException&) {
         }
 
         if (do_global && !render_global_points.empty()) {
-          auto buffer = std::make_shared<glk::PointCloudBuffer>(render_global_points);
+          global_pt_count = render_global_points.size();
+          auto buffer     = std::make_shared<glk::PointCloudBuffer>(render_global_points);
           viewer->update_drawable("global_map", buffer, guik::Rainbow().set_point_scale(point_scale));
         }
 
         if (do_local && !render_local_points.empty()) {
+          local_pt_count = render_local_points.size();
           for (auto& p : render_local_points) {
             Eigen::Vector4f p4(p.x(), p.y(), p.z(), 1.0f);
             p = (map_to_odom * p4).head<3>();
@@ -357,22 +423,65 @@ namespace simple_slam {
           glBindTexture(GL_TEXTURE_2D, 0);
         }
 
+        bool has_pose               = false;
+        Eigen::Matrix4f latest_pose = Eigen::Matrix4f::Identity();
+        std::string tf_err;
+
         try {
           geometry_msgs::msg::TransformStamped transform_stamped = tf_buffer_->lookupTransform("map", "base_link", tf2::TimePointZero);
-          Eigen::Matrix4f latest_pose                            = tf2::transformToEigen(transform_stamped.transform).matrix().cast<float>();
-          viewer->update_drawable("current_pose_map", glk::Primitives::coordinate_system(), guik::VertexColor().transform(latest_pose));
+          latest_pose                                            = tf2::transformToEigen(transform_stamped.transform).matrix().cast<float>();
+          pose_source_status                                     = "map->base_link";
+          has_pose                                               = true;
         } catch (const tf2::TransformException& ex) {
+          tf_err = ex.what();
+          if (++tf_warn_cnt % 120 == 1) {
+            RCLCPP_WARN(this->get_logger(), "TF lookup failed (map->base_link): %s", ex.what());
+          }
         }
 
         try {
           geometry_msgs::msg::TransformStamped transform_stamped_odom = tf_buffer_->lookupTransform("odom", "base_link", tf2::TimePointZero);
-          Eigen::Matrix4f odom_pose = tf2::transformToEigen(transform_stamped_odom.transform).matrix().cast<float>();
-          auto color_settings       = guik::VertexColor().set_color(1.0f, 1.0f, 1.0f, 0.5f).make_transparent();
+          Eigen::Matrix4f odom_pose   = tf2::transformToEigen(transform_stamped_odom.transform).matrix().cast<float>();
+          Eigen::Matrix4f odom_in_map = map_to_odom * odom_pose;
+          auto color_settings         = guik::VertexColor().set_color(1.0f, 1.0f, 1.0f, 0.5f).make_transparent();
+          viewer->update_drawable("current_pose_odom", glk::Primitives::coordinate_system(), color_settings.transform(odom_in_map).scale(0.5f));
 
-          // odom座標軸もmapに追従するように補正
-          viewer->update_drawable("current_pose_odom", glk::Primitives::coordinate_system(),
-                                  color_settings.transform(map_to_odom * odom_pose).scale(0.5f));
+          if (!has_pose) {
+            latest_pose        = odom_in_map;
+            pose_source_status = "odom->base_link (fallback)";
+            has_pose           = true;
+          }
         } catch (const tf2::TransformException& ex) {
+          if (!has_pose) {
+            pose_source_status = "ERR: " + (tf_err.empty() ? std::string(ex.what()) : tf_err);
+          }
+        }
+
+        if (has_pose) {
+          viewer->update_drawable("current_pose_map", glk::Primitives::coordinate_system(), guik::VertexColor().transform(latest_pose));
+          local_map_viewer->update_drawable("current_pose_map", glk::Primitives::coordinate_system(), guik::VertexColor().transform(latest_pose));
+
+          Eigen::Vector3f center_pos = latest_pose.block<3, 1>(0, 3);
+          last_center_pos            = center_pos;
+
+          if (current_follow_mode == 1) {
+            viewer->lookat(center_pos);
+            local_map_viewer->lookat(center_pos);
+          } else if (current_follow_mode == 2) {
+            Eigen::Matrix3f R_topdown;
+            R_topdown << 1.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f, -1.0f;
+
+            Eigen::Isometry3f T_global = Eigen::Isometry3f::Identity();
+            T_global.linear()          = R_topdown;
+            T_global.translation()     = center_pos + Eigen::Vector3f(0.0f, 0.0f, global_cam_height);
+
+            Eigen::Isometry3f T_local = Eigen::Isometry3f::Identity();
+            T_local.linear()          = R_topdown;
+            T_local.translation()     = center_pos + Eigen::Vector3f(0.0f, 0.0f, local_cam_height);
+
+            viewer->set_camera_control(std::make_shared<guik::StaticCameraControl>(T_global));
+            local_map_viewer->set_camera_control(std::make_shared<guik::StaticCameraControl>(T_local));
+          }
         }
 
         if (do_path && render_path) {

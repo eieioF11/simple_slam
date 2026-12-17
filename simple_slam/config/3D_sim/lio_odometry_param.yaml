@@ -5,13 +5,20 @@ lio_odometry:
       base_frame_id: "base_link"
       voxel_size: 0.25
       local_map_voxel_size: 0.25
+      factor_type: "vgicp" # "point_to_plane" または "vgicp"
+      vgicp:
+        voxel_size: 0.5 # VLP-16/屋外なら 0.5〜1.0、Mid-360/屋内なら 0.25〜0.5
+        num_neighbors: 10
+        lru_horizon: 100
+        lru_clear_cycle: 10
+        sigma: 0.05
       max_correspondences: 400
       num_threads: 4
       opt_outer_iterations: 4
       plane_fit_thresh: 0.15
       enable_deskew: true
       keyframe:
-        min_trans: 2.0    # 0.5m → 2.0m（時速20km走行でのキーフレーム過多を防止）
+        min_trans: 2.0 # 0.5m → 2.0m（時速20km走行でのキーフレーム過多を防止）
         min_rot: 0.3
 
       imu_acc_scale: 9.81
@@ -23,4 +30,3 @@ lio_odometry:
         gyro_noise: 0.02
         acc_bias_rw: 0.005
         gyro_bias_rw: 0.0005
-

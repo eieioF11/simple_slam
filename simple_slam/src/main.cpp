@@ -1,4 +1,4 @@
-#include "simple_slam/iridescence_viewer_component.hpp"
+#include "simple_slam/viewer/iridescence_viewer_component.hpp"
 #include <rclcpp/rclcpp.hpp>
 
 int main(int argc, char* argv[]) {

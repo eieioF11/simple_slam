@@ -6,35 +6,24 @@ from launch_ros.descriptions import ComposableNode
 
 def generate_launch_description():
     pkg_share_dir = get_package_share_directory('simple_slam')
+    config_dir = os.path.join(pkg_share_dir, 'config', '2D_v1')
     scan_matcher_param = os.path.join(
-        pkg_share_dir,
-        # get_package_share_directory('scan_matcher'),
-        'config',
-        '2D_v1',
+        config_dir,
         'scan_matcher_param.yaml'
     )
 
     pose_graph_optimizer_param = os.path.join(
-        pkg_share_dir,
-        # get_package_share_directory('pose_graph_optimizer'),
-        'config',
-        '2D_v1',
+        config_dir,
         'pose_graph_optimizer_param.yaml'
     )
 
     map_builder_param = os.path.join(
-        pkg_share_dir,
-        # get_package_share_directory('map_builder'),
-        'config',
-        '2D_v1',
+        config_dir,
         'map_builder_param.yaml'
     )
 
     loop_closure_param = os.path.join(
-        pkg_share_dir,
-        # get_package_share_directory('loop_closure'),
-        'config',
-        '2D_v1',
+        config_dir,
         'loop_closure_param.yaml'
     )
 
