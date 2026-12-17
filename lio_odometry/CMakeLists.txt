@@ -21,15 +21,19 @@ endif()
 find_package(ament_cmake_auto REQUIRED)
 find_package(PCL REQUIRED)
 find_package(OpenMP)
-if (OPENMP_FOUND)
-    set (CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${OpenMP_C_FLAGS}")
-    set (CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
+
+if(OPENMP_FOUND)
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${OpenMP_C_FLAGS}")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
 endif()
+
 find_package(Iridescence REQUIRED)
+
 if(NOT TARGET spdlog)
   # Stand-alone build
   find_package(spdlog REQUIRED)
 endif()
+
 find_package(GTSAM REQUIRED)
 ament_auto_find_build_dependencies()
 
@@ -44,8 +48,8 @@ target_include_directories(${PROJECT_NAME}_component PRIVATE
 )
 
 rclcpp_components_register_node(${PROJECT_NAME}_component
-  PLUGIN      "simple_slam::LioOdometry"
-  EXECUTABLE  ${PROJECT_NAME}
+  PLUGIN "simple_slam::LioOdometry"
+  EXECUTABLE ${PROJECT_NAME}
 )
 target_link_libraries(${PROJECT_NAME}_component
   tbb
@@ -58,10 +62,12 @@ target_link_libraries(${PROJECT_NAME}_component
 target_compile_definitions(${PROJECT_NAME}_component PRIVATE ${PCL_DEFINITIONS})
 
 # install config
-install(
-  DIRECTORY
+install(DIRECTORY include/
+  DESTINATION include
   DESTINATION share/${PROJECT_NAME}/
 )
+
+ament_export_include_directories(include)
 
 # build testing
 if(BUILD_TESTING)

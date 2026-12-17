@@ -12,4 +12,4 @@
         num_threads: 12 # [int] SGICPのスレッド数
         correspondence_randomness: 20 # [int] SGICPの対応点ランダム性
         voxel_resolution: 0.5 # [double] SGICPのボクセル解像度 [m]
-        registration_type: "VGICP" # [string] SGICPの登録タイプ ("VGICP" or "GICP")
+        registration_type: "GICP" # [string] SGICPの登録タイプ ("VGICP" or "GICP")

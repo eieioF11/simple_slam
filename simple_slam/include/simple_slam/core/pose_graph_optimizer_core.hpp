@@ -1,0 +1,326 @@
+#pragma once
+
+#include <cmath>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+#include <Eigen/Dense>
+
+#include <gtsam/geometry/Pose3.h>
+#include <gtsam/geometry/Rot3.h>
+#include <gtsam/inference/Symbol.h>
+#include <gtsam/navigation/ImuFactor.h>
+#include <gtsam/navigation/NavState.h>
+#include <gtsam/nonlinear/ISAM2.h>
+#include <gtsam/nonlinear/NonlinearFactorGraph.h>
+#include <gtsam/nonlinear/Values.h>
+#include <gtsam/slam/BetweenFactor.h>
+#include <gtsam/slam/PriorFactor.h>
+
+namespace simple_slam {
+
+  using gtsam::symbol_shorthand::B;
+  using gtsam::symbol_shorthand::V;
+  using gtsam::symbol_shorthand::X;
+
+  struct pose_graph_imu_data_t {
+    double timestamp     = 0.0;
+    Eigen::Vector3d acc  = Eigen::Vector3d::Zero();
+    Eigen::Vector3d gyro = Eigen::Vector3d::Zero();
+  };
+
+  struct pose_graph_config_t {
+    bool use_imu = false;
+
+    double relinearize_threshold = 0.1;
+    int relinearize_skip         = 1;
+    int isam2_update_num         = 3;
+
+    double imu_acc_scale       = 1.0;
+    double imu_gyro_scale      = 1.0;
+    double gravity_norm        = 9.81;
+    double acc_noise           = 0.1;
+    double gyro_noise          = 0.1;
+    double integration_cov     = 1e-4;
+    int init_imu_samples       = 50;
+    double imu_gap_thresh      = 0.5;
+    double imu_gap_fallback_dt = 0.01;
+    gtsam::Pose3 body_P_sensor = gtsam::Pose3();
+
+    double prior_vel_sigma  = 1e-2;
+    double prior_bias_sigma = 1e-3;
+    double bias_rw_sigma    = 1e-4;
+    double zero_vel_sigma   = 0.1;
+  };
+
+  struct pose_graph_result_t {
+    bool updated              = false;
+    bool ignored_missing_node = false;
+    bool gravity_aligned      = false;
+    double init_roll          = 0.0;
+    double init_pitch         = 0.0;
+    int imu_gap_warnings      = 0;
+    double last_imu_gap       = 0.0;
+    gtsam::Pose3 map_to_odom  = gtsam::Pose3();
+    std::map<int, gtsam::Pose3> optimized_poses;
+  };
+
+  class PoseGraphCore {
+  public:
+    explicit PoseGraphCore(const pose_graph_config_t& config) : cfg_(config) {
+      gtsam::ISAM2Params parameters;
+      parameters.relinearizeThreshold = cfg_.relinearize_threshold;
+      parameters.relinearizeSkip      = cfg_.relinearize_skip;
+      isam2_                          = std::make_unique<gtsam::ISAM2>(parameters);
+
+      prior_noise_        = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 1e-6, 1e-6, 1e-6, 1e-4, 1e-4, 1e-4).finished());
+      odom_noise_         = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 2e-2, 2e-2, 2e-2, 5e-2, 5e-2, 1e-1).finished());
+      loop_noise_         = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 2e-2, 2e-2, 2e-2, 2e-2, 2e-2, 2e-2).finished());
+      invalid_odom_noise_ = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 10.0, 10.0, 10.0, 10.0, 10.0, 10.0).finished());
+
+      if (cfg_.use_imu) {
+        prior_vel_noise_  = gtsam::noiseModel::Isotropic::Sigma(3, cfg_.prior_vel_sigma);
+        prior_bias_noise_ = gtsam::noiseModel::Isotropic::Sigma(6, cfg_.prior_bias_sigma);
+        bias_rw_noise_    = gtsam::noiseModel::Isotropic::Sigma(6, cfg_.bias_rw_sigma);
+        zero_vel_noise_   = gtsam::noiseModel::Isotropic::Sigma(3, cfg_.zero_vel_sigma);
+
+        auto preint_params                     = gtsam::PreintegrationParams::MakeSharedU(cfg_.gravity_norm);
+        preint_params->accelerometerCovariance = gtsam::Matrix33::Identity() * std::pow(cfg_.acc_noise, 2);
+        preint_params->gyroscopeCovariance     = gtsam::Matrix33::Identity() * std::pow(cfg_.gyro_noise, 2);
+        preint_params->integrationCovariance   = gtsam::Matrix33::Identity() * std::pow(cfg_.integration_cov, 2);
+        preint_params->setBodyPSensor(cfg_.body_P_sensor);
+
+        prev_bias_         = gtsam::imuBias::ConstantBias();
+        imu_preintegrated_ = std::make_shared<gtsam::PreintegratedImuMeasurements>(preint_params, prev_bias_);
+      }
+    }
+
+    bool useImu() const { return cfg_.use_imu; }
+
+    void pushImu(const pose_graph_imu_data_t& imu) {
+      if (!cfg_.use_imu) return;
+      std::lock_guard<std::mutex> lock(mtx_);
+      pose_graph_imu_data_t scaled = imu;
+      scaled.acc *= cfg_.imu_acc_scale;
+      scaled.gyro *= cfg_.imu_gyro_scale;
+      imu_buffer_.push_back(scaled);
+    }
+
+    pose_graph_result_t addOdometry(int kf_id, double timestamp, const gtsam::Pose3& raw_pose, bool is_odom_valid) {
+      std::lock_guard<std::mutex> lock(mtx_);
+      pose_graph_result_t result;
+
+      gtsam::Pose3 current_pose = raw_pose;
+      auto current_odom_noise   = is_odom_valid ? odom_noise_ : invalid_odom_noise_;
+
+      if (last_kf_id_ == -1) {
+        if (cfg_.use_imu) {
+          Eigen::Vector3d mean_acc = Eigen::Vector3d::Zero();
+          int imu_count            = 0;
+          for (const auto& imu : imu_buffer_) {
+            mean_acc += imu.acc;
+            if (++imu_count >= cfg_.init_imu_samples) break;
+          }
+
+          if (imu_count > 0) {
+            mean_acc /= imu_count;
+            Eigen::Vector3d acc_body = cfg_.body_P_sensor.rotation() * mean_acc;
+
+            double roll  = std::atan2(acc_body.y(), acc_body.z());
+            double pitch = std::atan2(-acc_body.x(), std::sqrt(acc_body.y() * acc_body.y() + acc_body.z() * acc_body.z()));
+            double yaw   = current_pose.rotation().yaw();
+
+            current_pose           = gtsam::Pose3(gtsam::Rot3::Ypr(yaw, pitch, roll), current_pose.translation());
+            result.gravity_aligned = true;
+            result.init_roll       = roll;
+            result.init_pitch      = pitch;
+          }
+
+          while (!imu_buffer_.empty()) {
+            if (imu_buffer_.front().timestamp <= timestamp) {
+              last_imu_time_ = imu_buffer_.front().timestamp;
+              imu_buffer_.pop_front();
+            } else {
+              break;
+            }
+          }
+          if (last_imu_time_ < 0.0) {
+            last_imu_time_ = timestamp;
+          }
+        }
+
+        graph_.add(gtsam::PriorFactor<gtsam::Pose3>(X(kf_id), current_pose, prior_noise_));
+        initial_estimate_.insert(X(kf_id), current_pose);
+
+        if (cfg_.use_imu) {
+          graph_.add(gtsam::PriorFactor<gtsam::Vector3>(V(kf_id), prev_velocity_, prior_vel_noise_));
+          graph_.add(gtsam::PriorFactor<gtsam::imuBias::ConstantBias>(B(kf_id), prev_bias_, prior_bias_noise_));
+          initial_estimate_.insert(V(kf_id), prev_velocity_);
+          initial_estimate_.insert(B(kf_id), prev_bias_);
+          imu_preintegrated_->resetIntegrationAndSetBias(prev_bias_);
+        }
+      } else {
+        bool imu_valid = false;
+
+        if (cfg_.use_imu) {
+          while (!imu_buffer_.empty()) {
+            const auto& imu = imu_buffer_.front();
+            if (imu.timestamp > timestamp) {
+              break;
+            }
+
+            double dt = imu.timestamp - last_imu_time_;
+            if (dt > cfg_.imu_gap_thresh) {
+              result.imu_gap_warnings++;
+              result.last_imu_gap = dt;
+              dt                  = cfg_.imu_gap_fallback_dt;
+            }
+
+            if (dt > 0.0) {
+              imu_preintegrated_->integrateMeasurement(imu.acc, imu.gyro, dt);
+              last_imu_time_ = imu.timestamp;
+            }
+            imu_buffer_.pop_front();
+          }
+
+          if (imu_preintegrated_->deltaTij() > 1e-4) {
+            imu_valid = true;
+          } else {
+            last_imu_time_ = timestamp;
+          }
+        }
+
+        gtsam::Pose3 relative_pose = last_pose_.between(current_pose);
+        graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(X(last_kf_id_), X(kf_id), relative_pose, current_odom_noise));
+
+        gtsam::Pose3 optimized_prev_pose = current_estimate_.exists(X(last_kf_id_)) ? current_estimate_.at<gtsam::Pose3>(X(last_kf_id_)) : last_pose_;
+
+        if (imu_valid) {
+          graph_.add(gtsam::ImuFactor(X(last_kf_id_), V(last_kf_id_), X(kf_id), V(kf_id), B(last_kf_id_), *imu_preintegrated_));
+          graph_.add(gtsam::BetweenFactor<gtsam::imuBias::ConstantBias>(B(last_kf_id_), B(kf_id), gtsam::imuBias::ConstantBias(), bias_rw_noise_));
+
+          gtsam::NavState prev_state(optimized_prev_pose, prev_velocity_);
+          gtsam::NavState prop_state = imu_preintegrated_->predict(prev_state, prev_bias_);
+
+          initial_estimate_.insert(X(kf_id), prop_state.pose());
+          initial_estimate_.insert(V(kf_id), prop_state.velocity());
+          initial_estimate_.insert(B(kf_id), prev_bias_);
+        } else {
+          initial_estimate_.insert(X(kf_id), optimized_prev_pose * relative_pose);
+
+          if (cfg_.use_imu) {
+            initial_estimate_.insert(V(kf_id), prev_velocity_);
+            initial_estimate_.insert(B(kf_id), prev_bias_);
+
+            graph_.add(gtsam::BetweenFactor<gtsam::Vector3>(V(last_kf_id_), V(kf_id), gtsam::Vector3::Zero(), zero_vel_noise_));
+            graph_.add(gtsam::BetweenFactor<gtsam::imuBias::ConstantBias>(B(last_kf_id_), B(kf_id), gtsam::imuBias::ConstantBias(), bias_rw_noise_));
+          }
+        }
+      }
+
+      last_kf_id_ = kf_id;
+      last_pose_  = current_pose;
+
+      updateIsam2Locked();
+
+      if (cfg_.use_imu) {
+        prev_velocity_ = current_estimate_.at<gtsam::Vector3>(V(kf_id));
+        prev_bias_     = current_estimate_.at<gtsam::imuBias::ConstantBias>(B(kf_id));
+        imu_preintegrated_->resetIntegrationAndSetBias(prev_bias_);
+      }
+
+      if (current_estimate_.exists(X(kf_id))) {
+        map_to_odom_transform_ = current_estimate_.at<gtsam::Pose3>(X(kf_id)) * current_pose.inverse();
+      }
+
+      result.updated         = true;
+      result.map_to_odom     = map_to_odom_transform_;
+      result.optimized_poses = collectOptimizedPosesLocked();
+      return result;
+    }
+
+    pose_graph_result_t addLoopClosure(int target_id, int current_id, const gtsam::Pose3& relative_pose) {
+      std::lock_guard<std::mutex> lock(mtx_);
+      pose_graph_result_t result;
+
+      if (target_id >= current_id) {
+        return result;
+      }
+
+      if (!current_estimate_.exists(X(current_id)) || !current_estimate_.exists(X(target_id))) {
+        result.ignored_missing_node = true;
+        return result;
+      }
+
+      graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(X(target_id), X(current_id), relative_pose, loop_noise_));
+
+      updateIsam2Locked();
+
+      if (last_kf_id_ != -1 && current_estimate_.exists(X(last_kf_id_))) {
+        map_to_odom_transform_ = current_estimate_.at<gtsam::Pose3>(X(last_kf_id_)) * last_pose_.inverse();
+      }
+
+      result.updated         = true;
+      result.map_to_odom     = map_to_odom_transform_;
+      result.optimized_poses = collectOptimizedPosesLocked();
+      return result;
+    }
+
+    gtsam::Pose3 getMapToOdom() const {
+      std::lock_guard<std::mutex> lock(mtx_);
+      return map_to_odom_transform_;
+    }
+
+  private:
+    pose_graph_config_t cfg_;
+    std::unique_ptr<gtsam::ISAM2> isam2_;
+    gtsam::NonlinearFactorGraph graph_;
+    gtsam::Values initial_estimate_;
+    gtsam::Values current_estimate_;
+
+    mutable std::mutex mtx_;
+    int last_kf_id_ = -1;
+
+    gtsam::Pose3 last_pose_;
+    gtsam::Pose3 map_to_odom_transform_;
+    gtsam::Vector3 prev_velocity_ = gtsam::Vector3::Zero();
+    gtsam::imuBias::ConstantBias prev_bias_;
+    std::shared_ptr<gtsam::PreintegratedImuMeasurements> imu_preintegrated_;
+    double last_imu_time_ = -1.0;
+    std::deque<pose_graph_imu_data_t> imu_buffer_;
+
+    gtsam::noiseModel::Diagonal::shared_ptr prior_noise_;
+    gtsam::noiseModel::Diagonal::shared_ptr odom_noise_;
+    gtsam::noiseModel::Base::shared_ptr loop_noise_;
+    gtsam::noiseModel::Diagonal::shared_ptr invalid_odom_noise_;
+    gtsam::noiseModel::Isotropic::shared_ptr prior_vel_noise_;
+    gtsam::noiseModel::Isotropic::shared_ptr prior_bias_noise_;
+    gtsam::noiseModel::Isotropic::shared_ptr bias_rw_noise_;
+    gtsam::noiseModel::Isotropic::shared_ptr zero_vel_noise_;
+
+    void updateIsam2Locked() {
+      isam2_->update(graph_, initial_estimate_);
+      for (int i = 0; i < cfg_.isam2_update_num; ++i) {
+        isam2_->update();
+      }
+      graph_.resize(0);
+      initial_estimate_.clear();
+      current_estimate_ = isam2_->calculateEstimate();
+    }
+
+    std::map<int, gtsam::Pose3> collectOptimizedPosesLocked() const {
+      std::map<int, gtsam::Pose3> sorted_poses;
+      for (const auto& key_value : current_estimate_) {
+        gtsam::Symbol sym(key_value.key);
+        if (sym.chr() == 'x') {
+          sorted_poses[static_cast<int>(sym.index())] = current_estimate_.at<gtsam::Pose3>(sym);
+        }
+      }
+      return sorted_poses;
+    }
+  };
+
+} // namespace simple_slam
