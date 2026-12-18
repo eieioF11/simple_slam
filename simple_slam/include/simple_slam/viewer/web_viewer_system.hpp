@@ -5,8 +5,10 @@
 #include <csignal>
 #include <cstdlib>
 #include <ctime>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <mutex>
 #include <set>
@@ -117,13 +119,25 @@ namespace simple_slam {
 
   class ManagedProcess {
   public:
+    using OutputCallback = std::function<void(const std::string& line)>;
+
     ManagedProcess() = default;
-    ~ManagedProcess() { stop(3000); }
+    ~ManagedProcess() {
+      stop(3000);
+      joinOutputThread();
+    }
 
     ManagedProcess(const ManagedProcess&)            = delete;
     ManagedProcess& operator=(const ManagedProcess&) = delete;
 
+    void setOutputCallback(OutputCallback cb) {
+      std::lock_guard<std::mutex> lock(mtx_);
+      output_cb_ = std::move(cb);
+    }
+
     bool start(const std::vector<std::string>& args, const std::string& label, const std::string& detail, std::string& err_msg) {
+      joinOutputThread();
+
       std::lock_guard<std::mutex> lock(mtx_);
       reapIfExitedLocked();
       if (pid_ > 0) {
@@ -132,6 +146,12 @@ namespace simple_slam {
       }
       if (args.empty()) {
         err_msg = "Empty command arguments.";
+        return false;
+      }
+
+      int pipefd[2] = {-1, -1};
+      if (::pipe(pipefd) != 0) {
+        err_msg = "Failed to create output pipe.";
         return false;
       }
 
@@ -144,6 +164,8 @@ namespace simple_slam {
 
       pid_t child = ::fork();
       if (child < 0) {
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
         err_msg = "Failed to fork child process.";
         return false;
       }
@@ -151,15 +173,55 @@ namespace simple_slam {
       if (child == 0) {
         // Put child in its own process group so stopping kills the whole launch/bag tree cleanly
         ::setpgid(0, 0);
+
+        // Detach stdin from controlling TTY (/dev/null) so background children
+        // (especially ros2 bag record's keyboard_handler) NEVER hang on SIGTTIN/SIGTTOU!
+        int devnull = ::open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+          ::dup2(devnull, STDIN_FILENO);
+          if (devnull > 2) ::close(devnull);
+        }
+
+        // Capture stdout & stderr through pipe
+        ::close(pipefd[0]);
+        ::dup2(pipefd[1], STDOUT_FILENO);
+        ::dup2(pipefd[1], STDERR_FILENO);
+        if (pipefd[1] > 2) ::close(pipefd[1]);
+
+        ::setenv("PYTHONUNBUFFERED", "1", 1);
         ::execvp(argv[0], argv.data());
         ::_exit(127);
       }
 
+      ::close(pipefd[1]);
       ::setpgid(child, child);
       pid_        = child;
       start_time_ = std::chrono::steady_clock::now();
       label_      = label;
       detail_     = detail;
+      last_error_.clear();
+
+      int read_fd = pipefd[0];
+      output_thread_ = std::thread([this, read_fd]() {
+        char buf[1024];
+        std::string pending;
+        ssize_t n = 0;
+        while ((n = ::read(read_fd, buf, sizeof(buf))) > 0) {
+          pending.append(buf, static_cast<size_t>(n));
+          size_t pos = 0;
+          while ((pos = pending.find('\n')) != std::string::npos) {
+            std::string line = pending.substr(0, pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            pending.erase(0, pos + 1);
+            if (!line.empty()) handleOutputLine(line);
+          }
+        }
+        if (!pending.empty()) {
+          handleOutputLine(pending);
+        }
+        ::close(read_fd);
+      });
+
       return true;
     }
 
@@ -174,7 +236,8 @@ namespace simple_slam {
         target_pid = pid_;
       }
 
-      // 1. Send SIGINT to process group (clean ROS 2 / rosbag2 shutdown)
+      // 1. Send SIGCONT + SIGINT to process group (clean ROS 2 / rosbag2 shutdown)
+      ::kill(-target_pid, SIGCONT);
       ::kill(-target_pid, SIGINT);
       if (waitForExit(target_pid, grace_ms)) {
         clearState(target_pid);
@@ -200,6 +263,11 @@ namespace simple_slam {
       std::lock_guard<std::mutex> lock(mtx_);
       reapIfExitedLocked();
       return pid_ > 0;
+    }
+
+    std::string getLastOutput() const {
+      std::lock_guard<std::mutex> lock(mtx_);
+      return last_error_;
     }
 
     struct status_t {
@@ -228,6 +296,25 @@ namespace simple_slam {
     std::chrono::steady_clock::time_point start_time_{};
     std::string label_;
     std::string detail_;
+    std::string last_error_;
+    OutputCallback output_cb_;
+    std::thread output_thread_;
+
+    void joinOutputThread() {
+      if (output_thread_.joinable() && output_thread_.get_id() != std::this_thread::get_id()) {
+        output_thread_.join();
+      }
+    }
+
+    void handleOutputLine(const std::string& line) {
+      OutputCallback cb;
+      {
+        std::lock_guard<std::mutex> lock(mtx_);
+        last_error_ = line;
+        cb          = output_cb_;
+      }
+      if (cb) cb(line);
+    }
 
     void reapIfExitedLocked() {
       if (pid_ <= 0) return;

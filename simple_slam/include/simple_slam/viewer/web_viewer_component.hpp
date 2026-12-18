@@ -92,6 +92,20 @@ namespace simple_slam {
       // 新しい ROS サービス呼び出しボタンを追加する場合は、同様に registerTriggerServiceAction(...) を追加してください
       registerTriggerServiceAction("save_map", "Save Map", "save_map", "primary");
 
+      // 子プロセス (ros2 launch / ros2 bag) の出力をブラウザの Logs タブへ転送
+      slam_proc_.setOutputCallback([this](const std::string& line) {
+        if (shutting_down_ || !server_) return;
+        std::string lvl = (line.find("ERROR") != std::string::npos || line.find("error:") != std::string::npos) ? "ERROR"
+                        : (line.find("WARN") != std::string::npos) ? "WARN" : "INFO";
+        server_->pushLog({lvl, "slam_launch", line});
+      });
+      rosbag_proc_.setOutputCallback([this](const std::string& line) {
+        if (shutting_down_ || !server_) return;
+        std::string lvl = (line.find("ERROR") != std::string::npos || line.find("error:") != std::string::npos) ? "ERROR"
+                        : (line.find("WARN") != std::string::npos) ? "WARN" : "INFO";
+        server_->pushLog({lvl, "rosbag_record", line});
+      });
+
       // SLAM Launch / Rosbag / Shutdown 制御アクション登録
       registerSystemActions();
 
@@ -351,7 +365,7 @@ namespace simple_slam {
                                 std::string prefix      = bag_name.empty() ? "rosbag" : bag_name;
                                 std::string output_path = (std::filesystem::path(expanded_dir) / (prefix + "_" + makeTimestampString())).string();
 
-                                std::vector<std::string> args = {"ros2", "bag", "record", "-o", output_path};
+                                std::vector<std::string> args = {"ros2", "bag", "record", "--disable-keyboard-controls", "-o", output_path};
                                 size_t valid_topic_count      = 0;
 
                                 if (record_all) {
@@ -377,14 +391,28 @@ namespace simple_slam {
                                   ok                         = rosbag_proc_.start(args, output_path, dir_raw, err);
                                 }
                                 publishSystemState();
-                                if (ok) {
-                                  RCLCPP_INFO(this->get_logger(), "Started rosbag recording -> %s (%zu topics)", output_path.c_str(),
-                                              valid_topic_count);
-                                  respond(true, "Recording rosbag to " + output_path);
-                                } else {
+                                if (!ok) {
                                   RCLCPP_WARN(this->get_logger(), "Failed to start rosbag recording: %s", err.c_str());
                                   respond(false, err);
+                                  return;
                                 }
+
+                                RCLCPP_INFO(this->get_logger(), "Started rosbag recording -> %s (%zu topics)", output_path.c_str(),
+                                            valid_topic_count);
+                                // Check briefly whether ros2 bag record exited immediately (e.g., missing rosbag2 or bad arg)
+                                std::thread([this, output_path, respond]() {
+                                  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                                  if (!rosbag_proc_.isRunning()) {
+                                    std::string detail = rosbag_proc_.getLastOutput();
+                                    if (!shutting_down_) publishSystemState();
+                                    std::string msg = "ros2 bag record exited immediately.";
+                                    if (!detail.empty()) msg += " (" + detail + ")";
+                                    RCLCPP_ERROR(this->get_logger(), "%s", msg.c_str());
+                                    respond(false, msg);
+                                  } else {
+                                    respond(true, "Recording rosbag to " + output_path);
+                                  }
+                                }).detach();
                               });
 
       // 5. Rosbag 記録停止
@@ -403,11 +431,33 @@ namespace simple_slam {
                                     publishSystemState();
                                     publishRosbagList();
                                   }
-                                  if (stopped) {
-                                    RCLCPP_INFO(this->get_logger(), "Stopped rosbag recording: %s", saved_path.c_str());
-                                    respond(true, "Rosbag saved: " + saved_path);
-                                  } else {
+                                  if (!stopped) {
                                     respond(false, "Rosbag is not currently recording.");
+                                    return;
+                                  }
+
+                                  namespace fs = std::filesystem;
+                                  std::error_code ec;
+                                  if (!saved_path.empty() && fs::exists(saved_path, ec) && fs::is_directory(saved_path, ec)) {
+                                    uint64_t total_bytes = 0;
+                                    size_t file_cnt      = 0;
+                                    for (const auto& sub : fs::recursive_directory_iterator(saved_path, ec)) {
+                                      if (sub.is_regular_file(ec)) {
+                                        file_cnt++;
+                                        total_bytes += sub.file_size(ec);
+                                      }
+                                    }
+                                    std::ostringstream ss;
+                                    ss << std::fixed << std::setprecision(1) << "Rosbag saved: " << saved_path << " (" << file_cnt << " files, "
+                                       << (static_cast<double>(total_bytes) / (1024.0 * 1024.0)) << " MB)";
+                                    RCLCPP_INFO(this->get_logger(), "%s", ss.str().c_str());
+                                    respond(true, ss.str());
+                                  } else {
+                                    std::string detail = rosbag_proc_.getLastOutput();
+                                    std::string msg    = "Rosbag stopped, but no files were saved at " + saved_path;
+                                    if (!detail.empty()) msg += " (" + detail + ")";
+                                    RCLCPP_WARN(this->get_logger(), "%s", msg.c_str());
+                                    respond(false, msg);
                                   }
                                 }).detach();
                               });
