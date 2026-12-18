@@ -538,16 +538,25 @@
         this._zoom(e.deltaY > 0 ? 1.12 : 0.89);
       }, { passive: false });
 
-      // Touch support (smartphones / tablets)
+      // Touch support (smartphones / tablets: 1-finger orbit, 2-finger pinch/pan, double-tap reset)
       let lastTouchDist = 0;
       let lastTouchCenter = null;
+      let lastTapTime = 0;
 
       c.addEventListener("touchstart", (e) => {
         e.preventDefault();
         if (e.touches.length === 1) {
+          const now = Date.now();
+          if (now - lastTapTime < 280) {
+            this.resetCamera(state.robotPos);
+            lastTapTime = 0;
+          } else {
+            lastTapTime = now;
+          }
           lastX = e.touches[0].clientX;
           lastY = e.touches[0].clientY;
         } else if (e.touches.length === 2) {
+          lastTapTime = 0;
           const t0 = e.touches[0], t1 = e.touches[1];
           lastTouchDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
           lastTouchCenter = [(t0.clientX + t1.clientX) / 2, (t0.clientY + t1.clientY) / 2];
@@ -559,6 +568,7 @@
         if (e.touches.length === 1) {
           const dx = e.touches[0].clientX - lastX;
           const dy = e.touches[0].clientY - lastY;
+          if (Math.hypot(dx, dy) > 4) lastTapTime = 0;
           lastX = e.touches[0].clientX;
           lastY = e.touches[0].clientY;
           this._orbit(dx, dy);
@@ -577,7 +587,12 @@
         }
       }, { passive: false });
 
-      c.addEventListener("touchend", () => {
+      c.addEventListener("touchend", (e) => {
+        if (e.touches.length === 1) {
+          // Smooth handoff when lifting one finger from a 2-finger pinch
+          lastX = e.touches[0].clientX;
+          lastY = e.touches[0].clientY;
+        }
         lastTouchDist = 0;
         lastTouchCenter = null;
       });
@@ -906,14 +921,23 @@
         this.scale = Math.max(0.1, Math.min(50, this.scale * factor));
       }, { passive: false });
 
-      // Touch pan & pinch zoom
+      // Touch pan, pinch zoom & double-tap fit
       let lastTouchDist = 0;
+      let lastTapTime = 0;
       c.addEventListener("touchstart", (e) => {
         e.preventDefault();
         if (e.touches.length === 1) {
+          const now = Date.now();
+          if (now - lastTapTime < 280) {
+            this.fitToView();
+            lastTapTime = 0;
+          } else {
+            lastTapTime = now;
+          }
           lastX = e.touches[0].clientX;
           lastY = e.touches[0].clientY;
         } else if (e.touches.length === 2) {
+          lastTapTime = 0;
           const t0 = e.touches[0], t1 = e.touches[1];
           lastTouchDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
           lastX = (t0.clientX + t1.clientX) / 2;
@@ -925,8 +949,11 @@
         e.preventDefault();
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         if (e.touches.length === 1) {
-          this.offsetX += (e.touches[0].clientX - lastX) * dpr;
-          this.offsetY += (e.touches[0].clientY - lastY) * dpr;
+          const dx = e.touches[0].clientX - lastX;
+          const dy = e.touches[0].clientY - lastY;
+          if (Math.hypot(dx, dy) > 4) lastTapTime = 0;
+          this.offsetX += dx * dpr;
+          this.offsetY += dy * dpr;
           lastX = e.touches[0].clientX;
           lastY = e.touches[0].clientY;
         } else if (e.touches.length === 2) {
@@ -951,7 +978,13 @@
         }
       }, { passive: false });
 
-      c.addEventListener("touchend", () => { lastTouchDist = 0; });
+      c.addEventListener("touchend", (e) => {
+        if (e.touches.length === 1) {
+          lastX = e.touches[0].clientX;
+          lastY = e.touches[0].clientY;
+        }
+        lastTouchDist = 0;
+      });
     }
   }
 
@@ -1054,6 +1087,43 @@
   }
 
   window.addEventListener("resize", resizeAllCanvases);
+  window.addEventListener("orientationchange", () => setTimeout(resizeAllCanvases, 150));
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", () => requestAnimationFrame(resizeAllCanvases));
+  }
+
+  // Allow horizontal scrolling with mouse wheel on top tab / action bars when buttons overflow
+  for (const el of document.querySelectorAll(".topbar, .action-strip, .tab-strip")) {
+    el.addEventListener("wheel", (e) => {
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && el.scrollWidth > el.clientWidth) {
+        e.preventDefault();
+        el.scrollLeft += e.deltaY;
+      }
+    }, { passive: false });
+  }
+
+  // Mobile Telemetry HUD compact toggle & Floating Quick Camera Controls
+  document.getElementById("hud-telemetry").addEventListener("click", () => {
+    document.getElementById("hud-telemetry").classList.toggle("compact");
+  });
+
+  function applyZoomToActiveScenes(factor) {
+    if (state.activeTab === "local") {
+      localScene._zoom(factor);
+    } else if (state.activeTab === "split") {
+      globalScene._zoom(factor);
+      localScene._zoom(factor);
+    } else {
+      globalScene._zoom(factor);
+    }
+  }
+
+  document.getElementById("btn-fab-zoom-in").addEventListener("click", () => applyZoomToActiveScenes(0.78));
+  document.getElementById("btn-fab-zoom-out").addEventListener("click", () => applyZoomToActiveScenes(1.28));
+  document.getElementById("btn-fab-recenter").addEventListener("click", () => {
+    globalScene.resetCamera(state.robotPos);
+    localScene.resetCamera(state.robotPos);
+  });
 
   // =========================================================================
   // 7. Control Panel & Log UI Bindings
@@ -1417,6 +1487,10 @@
     const willOpen = pop.classList.contains("hidden");
     closeAllPopovers();
     if (willOpen) {
+      if (window.innerWidth <= 768) {
+        document.getElementById("controls-panel").classList.add("hidden");
+        refreshClientButtons();
+      }
       pop.classList.remove("hidden");
       document.getElementById(btnId).classList.add("active");
       if (onOpen) onOpen();
@@ -1775,6 +1849,8 @@
     sendServerAction("system_shutdown", { confirm: true });
   });
 
+  let lastFpsVal = 0;
+
   function updateTelemetryHud() {
     document.getElementById("stat-tf").textContent = state.tfSource;
     document.getElementById("stat-pos").textContent =
@@ -1782,6 +1858,8 @@
     document.getElementById("stat-yaw").textContent = `${((state.robotYaw * 180) / Math.PI).toFixed(1)}°`;
     document.getElementById("stat-pts").textContent =
       `G:${state.counts.global} / L:${state.counts.local} / C:${state.counts.current}`;
+    document.getElementById("hud-summary").textContent =
+      `(${state.robotPos[0].toFixed(1)}, ${state.robotPos[1].toFixed(1)}) • G:${state.counts.global} • ${lastFpsVal}fps`;
   }
 
   function connectWebSocket() {
@@ -1832,7 +1910,10 @@
     frameCount++;
     if (now - lastFpsTime >= 1000) {
       const fps = Math.round((frameCount * 1000) / (now - lastFpsTime));
+      lastFpsVal = fps;
       document.getElementById("stat-fps").textContent = `${fps} fps (${state.clients} cl)`;
+      document.getElementById("hud-summary").textContent =
+        `(${state.robotPos[0].toFixed(1)}, ${state.robotPos[1].toFixed(1)}) • G:${state.counts.global} • ${fps}fps`;
       frameCount = 0;
       lastFpsTime = now;
     }
@@ -1843,9 +1924,10 @@
   // Boot
   buildViewTabs();
   buildClientButtons();
-  // On small screens, hide control panel by default to maximize 3D space
-  if (window.innerWidth < 800) {
+  // On small screens, hide control panel and collapse telemetry HUD by default to maximize 3D space
+  if (window.innerWidth <= 800) {
     document.getElementById("controls-panel").classList.add("hidden");
+    document.getElementById("hud-telemetry").classList.add("compact");
     refreshClientButtons();
   }
   connectWebSocket();

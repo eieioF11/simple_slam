@@ -2,7 +2,11 @@
 <html lang="ja">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#161b24" />
   <title>simple_slam Web Viewer</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
@@ -145,13 +149,23 @@
           </div>
         </div>
 
-        <!-- Bottom-Left Compact Telemetry HUD -->
-        <div class="hud-telemetry" id="hud-telemetry">
-          <div class="hud-row"><span class="hud-key">TF</span><span class="hud-val" id="stat-tf">waiting...</span></div>
-          <div class="hud-row"><span class="hud-key">Pos</span><span class="hud-val" id="stat-pos">0.00, 0.00, 0.00</span></div>
-          <div class="hud-row"><span class="hud-key">Yaw</span><span class="hud-val" id="stat-yaw">0.0°</span></div>
-          <div class="hud-row"><span class="hud-key">Pts</span><span class="hud-val" id="stat-pts">G:0 / L:0 / C:0</span></div>
-          <div class="hud-row"><span class="hud-key">FPS</span><span class="hud-val" id="stat-fps">--</span></div>
+        <!-- Bottom-Left Compact Telemetry HUD (tap on mobile to collapse/expand) -->
+        <div class="hud-telemetry" id="hud-telemetry" title="Tap to toggle compact view">
+          <div class="hud-summary" id="hud-summary">0.00, 0.00 &bull; -- fps</div>
+          <div class="hud-details">
+            <div class="hud-row"><span class="hud-key">TF</span><span class="hud-val" id="stat-tf">waiting...</span></div>
+            <div class="hud-row"><span class="hud-key">Pos</span><span class="hud-val" id="stat-pos">0.00, 0.00, 0.00</span></div>
+            <div class="hud-row"><span class="hud-key">Yaw</span><span class="hud-val" id="stat-yaw">0.0°</span></div>
+            <div class="hud-row"><span class="hud-key">Pts</span><span class="hud-val" id="stat-pts">G:0 / L:0 / C:0</span></div>
+            <div class="hud-row"><span class="hud-key">FPS</span><span class="hud-val" id="stat-fps">--</span></div>
+          </div>
+        </div>
+
+        <!-- Mobile-friendly Floating Quick Zoom & Recenter Controls -->
+        <div class="touch-fab-stack" aria-label="Quick camera controls">
+          <button class="fab-btn" id="btn-fab-zoom-in" title="Zoom In">+</button>
+          <button class="fab-btn" id="btn-fab-zoom-out" title="Zoom Out">&minus;</button>
+          <button class="fab-btn" id="btn-fab-recenter" title="Recenter Camera">&#x25CE;</button>
         </div>
 
         <!-- Right Collapsible Controls Panel -->
@@ -199,7 +213,8 @@
             <label class="ctrl-check"><input type="checkbox" id="layer-axes" checked /> TF Axes (map / base / odom)</label>
             <div class="ctrl-divider"></div>
             <div class="ctrl-hint">
-              Left drag: Rotate &bull; Right / Shift+drag: Pan &bull; Wheel / Pinch: Zoom
+              PC: Left Rotate &bull; Right/Shift Pan &bull; Wheel Zoom<br />
+              Mobile: 1-finger Rotate &bull; 2-finger Pan/Pinch &bull; Double-tap Reset
             </div>
           </div>
         </aside>
