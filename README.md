@@ -17,6 +17,7 @@ Both implementations are organized as composable ROS 2 components. The launch fi
 - Loop-constraint detection and pose graph optimization
 - TF broadcasting for `odom` and `base_link`
 - Iridescence-based 3D visualization
+- Browser-based 3D Web Viewer (accessible from PC/mobile on the same LAN, with SLAM launch control, rosbag recording/management, system resource gauges, and host shutdown)
 - Composable nodes for intra-process communication
 
 ## Package Structure
@@ -181,6 +182,43 @@ IMU:         /livox/imu
 
 For v2, remap `in_points` and `imu` or update the launch file when using another sensor. v1 needs only `in_points` for 3D or `in_scan` for 2D.
 
+### Web Viewer
+
+Launch the Web Viewer standalone (recommended when starting/stopping SLAM from the browser):
+
+```bash
+ros2 launch simple_slam web_viewer.launch.py web_port:=8080
+```
+
+Or launch SLAM together with the Web Viewer:
+
+```bash
+ros2 launch simple_slam simple_slam_web.launch.py web_port:=8080
+```
+
+Open `http://<host-ip>:8080` from a browser on any PC, tablet, or smartphone on the same network. If a firewall is enabled, allow the port (e.g., `sudo ufw allow 8080/tcp`).
+
+Parameters can be configured in `simple_slam/config/web_viewer_param.yaml` (such as `host`, `port`, `launch_dir`, `default_rosbag_dir`, and `shutdown_command`).
+
+#### Host Shutdown Permission (Polkit)
+
+To use the **Shutdown** button in the Web Viewer without interactive password authentication (including over SSH or headless setups), add a Polkit rule for the current user (`$USER`):
+
+```bash
+sudo tee /etc/polkit-1/rules.d/50-allow-simple-slam-poweroff.rules <<EOF
+polkit.addRule(function(action, subject) {
+  if ((action.id == "org.freedesktop.login1.power-off" ||
+       action.id == "org.freedesktop.login1.power-off-multiple-sessions") &&
+      subject.user == "${USER}") {
+    return polkit.Result.YES;
+  }
+});
+EOF
+```
+
+`polkit` reloads rules automatically—no reboot or rebuild is required.  
+(To allow any user in the `sudo` group instead of a single user, replace `subject.user == "${USER}"` with `subject.isInGroup("sudo")`.)
+
 ## Configuration
 
 The YAML parameter files are under:
@@ -190,6 +228,7 @@ simple_slam/config/3D_v1/
 simple_slam/config/2D_v1/
 simple_slam/config/3D/
 simple_slam/config/3D_sim/
+simple_slam/config/web_viewer_param.yaml
 ```
 
 v1 settings include the scan-matcher type, voxel and keyframe thresholds, and registration parameters. v2 settings add LiDAR/IMU extrinsics and IMU noise parameters.
