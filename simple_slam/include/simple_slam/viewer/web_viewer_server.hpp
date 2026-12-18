@@ -325,6 +325,8 @@ namespace simple_slam {
       broadcastText(std::make_shared<std::string>("{\"type\":\"viewer_reset\"}"), 0);
     }
 
+    void broadcastJson(const std::string& json) { broadcastText(std::make_shared<std::string>(json), 0); }
+
     size_t clientCount() const { return client_count_.load(); }
 
   private:

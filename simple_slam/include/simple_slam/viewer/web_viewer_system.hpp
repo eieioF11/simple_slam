@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <mutex>
 #include <set>
@@ -289,6 +290,348 @@ namespace simple_slam {
 
     out_msg = "Failed to execute shutdown (permission denied). Configure passwordless sudo for shutdown or set web_viewer.shutdown_command.";
     return false;
+  }
+
+  struct system_metrics_t {
+    double cpu_percent         = 0.0;
+    std::vector<double> cpu_cores;
+    double mem_used_mb         = 0.0;
+    double mem_total_mb        = 0.0;
+    double mem_percent         = 0.0;
+    bool has_temp              = false;
+    double cpu_temp_c          = 0.0;
+    double load_1m             = 0.0;
+    double load_5m             = 0.0;
+    double load_15m            = 0.0;
+    double disk_free_gb        = 0.0;
+    double disk_total_gb       = 0.0;
+    double disk_used_percent   = 0.0;
+  };
+
+  class SystemMonitor {
+  public:
+    system_metrics_t sample(const std::string& disk_path = "~") {
+      std::lock_guard<std::mutex> lock(mtx_);
+      system_metrics_t m;
+      sampleCpuLocked(m);
+      sampleMemory(m);
+      sampleTemperature(m);
+      sampleLoadAvg(m);
+      sampleDisk(m, disk_path);
+      return m;
+    }
+
+  private:
+    struct cpu_times_t {
+      uint64_t idle  = 0;
+      uint64_t total = 0;
+    };
+
+    std::mutex mtx_;
+    bool has_prev_cpu_ = false;
+    cpu_times_t prev_total_cpu_;
+    std::vector<cpu_times_t> prev_core_cpus_;
+
+    static bool parseCpuLine(const std::string& line, cpu_times_t& out) {
+      std::istringstream iss(line);
+      std::string label;
+      uint64_t user = 0, nice = 0, system = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+      if (!(iss >> label >> user >> nice >> system >> idle)) return false;
+      iss >> iowait >> irq >> softirq >> steal;
+      out.idle  = idle + iowait;
+      out.total = user + nice + system + idle + iowait + irq + softirq + steal;
+      return true;
+    }
+
+    static double computeCpuPercent(const cpu_times_t& prev, const cpu_times_t& curr) {
+      if (curr.total <= prev.total) return 0.0;
+      uint64_t d_total = curr.total - prev.total;
+      uint64_t d_idle  = (curr.idle >= prev.idle) ? (curr.idle - prev.idle) : 0;
+      if (d_idle >= d_total) return 0.0;
+      return std::clamp(100.0 * static_cast<double>(d_total - d_idle) / static_cast<double>(d_total), 0.0, 100.0);
+    }
+
+    void sampleCpuLocked(system_metrics_t& m) {
+      std::ifstream ifs("/proc/stat");
+      if (!ifs) return;
+
+      std::string line;
+      cpu_times_t curr_total{};
+      bool got_total = false;
+      std::vector<cpu_times_t> curr_cores;
+
+      while (std::getline(ifs, line)) {
+        if (line.rfind("cpu ", 0) == 0) {
+          got_total = parseCpuLine(line, curr_total);
+        } else if (line.rfind("cpu", 0) == 0 && line.size() > 3 && line[3] >= '0' && line[3] <= '9') {
+          cpu_times_t core{};
+          if (parseCpuLine(line, core)) {
+            curr_cores.push_back(core);
+          }
+        } else if (got_total) {
+          break;
+        }
+      }
+
+      if (!got_total) return;
+
+      if (has_prev_cpu_) {
+        m.cpu_percent = computeCpuPercent(prev_total_cpu_, curr_total);
+        m.cpu_cores.resize(curr_cores.size(), 0.0);
+        for (size_t i = 0; i < curr_cores.size(); ++i) {
+          if (i < prev_core_cpus_.size()) {
+            m.cpu_cores[i] = computeCpuPercent(prev_core_cpus_[i], curr_cores[i]);
+          }
+        }
+      } else {
+        m.cpu_cores.assign(curr_cores.size(), 0.0);
+      }
+
+      prev_total_cpu_ = curr_total;
+      prev_core_cpus_ = std::move(curr_cores);
+      has_prev_cpu_   = true;
+    }
+
+    static void sampleMemory(system_metrics_t& m) {
+      std::ifstream ifs("/proc/meminfo");
+      if (!ifs) return;
+
+      uint64_t total_kb = 0, avail_kb = 0, free_kb = 0, buffers_kb = 0, cached_kb = 0;
+      bool has_avail = false;
+      std::string key;
+      uint64_t val = 0;
+      std::string unit;
+
+      while (ifs >> key >> val) {
+        std::getline(ifs, unit);
+        if (key == "MemTotal:")
+          total_kb = val;
+        else if (key == "MemAvailable:") {
+          avail_kb  = val;
+          has_avail = true;
+        } else if (key == "MemFree:")
+          free_kb = val;
+        else if (key == "Buffers:")
+          buffers_kb = val;
+        else if (key == "Cached:")
+          cached_kb = val;
+      }
+
+      if (total_kb == 0) return;
+      if (!has_avail) {
+        avail_kb = free_kb + buffers_kb + cached_kb;
+      }
+      uint64_t used_kb = (total_kb > avail_kb) ? (total_kb - avail_kb) : 0;
+      m.mem_total_mb   = static_cast<double>(total_kb) / 1024.0;
+      m.mem_used_mb    = static_cast<double>(used_kb) / 1024.0;
+      m.mem_percent    = std::clamp(100.0 * static_cast<double>(used_kb) / static_cast<double>(total_kb), 0.0, 100.0);
+    }
+
+    static void sampleTemperature(system_metrics_t& m) {
+      namespace fs = std::filesystem;
+      std::error_code ec;
+      const fs::path base("/sys/class/thermal");
+      if (!fs::exists(base, ec) || !fs::is_directory(base, ec)) return;
+
+      double fallback_temp = -1.0;
+      for (const auto& entry : fs::directory_iterator(base, ec)) {
+        std::string name = entry.path().filename().string();
+        if (name.rfind("thermal_zone", 0) != 0) continue;
+
+        std::ifstream temp_ifs(entry.path() / "temp");
+        double raw_temp = 0.0;
+        if (!(temp_ifs >> raw_temp) || raw_temp <= 0.0) continue;
+        double temp_c = (raw_temp > 1000.0) ? (raw_temp / 1000.0) : raw_temp;
+        if (temp_c < 1.0 || temp_c > 150.0) continue;
+
+        if (fallback_temp < 0.0) fallback_temp = temp_c;
+
+        std::ifstream type_ifs(entry.path() / "type");
+        std::string zone_type;
+        if (std::getline(type_ifs, zone_type)) {
+          if (zone_type.find("cpu") != std::string::npos || zone_type.find("x86_pkg") != std::string::npos ||
+              zone_type.find("soc") != std::string::npos || zone_type.find("coretemp") != std::string::npos ||
+              zone_type.find("k10temp") != std::string::npos) {
+            m.has_temp   = true;
+            m.cpu_temp_c = temp_c;
+            return;
+          }
+        }
+      }
+
+      if (fallback_temp >= 0.0) {
+        m.has_temp   = true;
+        m.cpu_temp_c = fallback_temp;
+      }
+    }
+
+    static void sampleLoadAvg(system_metrics_t& m) {
+      std::ifstream ifs("/proc/loadavg");
+      if (!ifs) return;
+      ifs >> m.load_1m >> m.load_5m >> m.load_15m;
+    }
+
+    static void sampleDisk(system_metrics_t& m, const std::string& disk_path) {
+      namespace fs = std::filesystem;
+      fs::path target(expandHomePath(disk_path.empty() ? "~" : disk_path));
+      std::error_code ec;
+      while (!target.empty() && !fs::exists(target, ec)) {
+        fs::path parent = target.parent_path();
+        if (parent == target) break;
+        target = parent;
+      }
+      if (target.empty() || !fs::exists(target, ec)) {
+        target = "/";
+      }
+      auto si = fs::space(target, ec);
+      if (ec || si.capacity == 0) return;
+
+      constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+      m.disk_total_gb       = static_cast<double>(si.capacity) / kGiB;
+      m.disk_free_gb        = static_cast<double>(si.available) / kGiB;
+      double used           = (si.capacity > si.available) ? static_cast<double>(si.capacity - si.available) : 0.0;
+      m.disk_used_percent   = std::clamp(100.0 * used / static_cast<double>(si.capacity), 0.0, 100.0);
+    }
+  };
+
+  struct rosbag_entry_t {
+    std::string name;
+    std::string path;
+    std::string storage_type = "unknown";
+    std::string modified_str;
+    int64_t mtime_epoch      = 0;
+    uint64_t size_bytes      = 0;
+    size_t file_count        = 0;
+    bool has_metadata        = false;
+    bool is_recording        = false;
+  };
+
+  inline std::string formatFileTime(const std::filesystem::file_time_type& ftime, int64_t& out_epoch) {
+    using namespace std::chrono;
+    auto sctp = time_point_cast<system_clock::duration>(ftime - std::filesystem::file_time_type::clock::now() + system_clock::now());
+    std::time_t tt = system_clock::to_time_t(sctp);
+    out_epoch      = static_cast<int64_t>(tt);
+    std::tm tm_buf{};
+    localtime_r(&tt, &tm_buf);
+    std::ostringstream ss;
+    ss << std::put_time(&tm_buf, "%Y-%m-%d %H:%M:%S");
+    return ss.str();
+  }
+
+  inline std::vector<rosbag_entry_t> scanRosbags(const std::string& dir_raw, const std::string& active_recording_path = "") {
+    namespace fs = std::filesystem;
+    std::vector<rosbag_entry_t> out;
+
+    fs::path base(expandHomePath(dir_raw.empty() ? "~/rosbag" : dir_raw));
+    std::error_code ec;
+    if (!fs::exists(base, ec) || !fs::is_directory(base, ec)) {
+      return out;
+    }
+
+    fs::path active_canon;
+    if (!active_recording_path.empty()) {
+      active_canon = fs::weakly_canonical(fs::path(active_recording_path), ec);
+    }
+
+    for (const auto& entry : fs::directory_iterator(base, ec)) {
+      std::error_code item_ec;
+      if (!entry.is_directory(item_ec)) continue;
+
+      rosbag_entry_t info;
+      info.name = entry.path().filename().string();
+      if (info.name.empty() || info.name[0] == '.') continue;
+      info.path = fs::weakly_canonical(entry.path(), item_ec).string();
+
+      if (!active_canon.empty() && fs::path(info.path) == active_canon) {
+        info.is_recording = true;
+      }
+
+      auto lwt = fs::last_write_time(entry.path(), item_ec);
+      if (!item_ec) {
+        info.modified_str = formatFileTime(lwt, info.mtime_epoch);
+      }
+
+      // Compute recursive size, file count, and detect rosbag storage type
+      for (const auto& sub : fs::recursive_directory_iterator(entry.path(), fs::directory_options::skip_permission_denied, item_ec)) {
+        std::error_code f_ec;
+        if (!sub.is_regular_file(f_ec)) continue;
+        info.file_count++;
+        uint64_t sz = sub.file_size(f_ec);
+        if (!f_ec) info.size_bytes += sz;
+
+        std::string fname = sub.path().filename().string();
+        std::string ext   = sub.path().extension().string();
+        if (fname == "metadata.yaml") {
+          info.has_metadata = true;
+        } else if (ext == ".mcap") {
+          info.storage_type = "mcap";
+        } else if (ext == ".db3") {
+          if (info.storage_type == "unknown") info.storage_type = "sqlite3";
+        }
+      }
+
+      out.push_back(std::move(info));
+    }
+
+    std::sort(out.begin(), out.end(), [](const rosbag_entry_t& a, const rosbag_entry_t& b) {
+      if (a.mtime_epoch != b.mtime_epoch) return a.mtime_epoch > b.mtime_epoch;
+      return a.name > b.name;
+    });
+    return out;
+  }
+
+  inline bool deleteRosbagDirectory(const std::string& base_dir_raw, const std::string& bag_name, const std::string& active_recording_path,
+                                    uint64_t& freed_bytes, std::string& err_msg) {
+    namespace fs = std::filesystem;
+    freed_bytes  = 0;
+
+    if (bag_name.empty() || bag_name == "." || bag_name == ".." || bag_name.find('/') != std::string::npos ||
+        bag_name.find('\\') != std::string::npos || bag_name.find("..") != std::string::npos) {
+      err_msg = "Invalid rosbag name: " + bag_name;
+      return false;
+    }
+
+    std::error_code ec;
+    fs::path base_canon = fs::weakly_canonical(fs::path(expandHomePath(base_dir_raw.empty() ? "~/rosbag" : base_dir_raw)), ec);
+    if (ec || !fs::exists(base_canon, ec) || !fs::is_directory(base_canon, ec)) {
+      err_msg = "Rosbag directory does not exist: " + base_dir_raw;
+      return false;
+    }
+
+    fs::path target = fs::weakly_canonical(base_canon / bag_name, ec);
+    if (ec || !fs::exists(target, ec) || !fs::is_directory(target, ec)) {
+      err_msg = "Rosbag not found: " + bag_name;
+      return false;
+    }
+
+    // Strict containment check: target must be a direct child of base_canon
+    if (target.parent_path() != base_canon) {
+      err_msg = "Refused to delete path outside rosbag directory: " + bag_name;
+      return false;
+    }
+
+    if (!active_recording_path.empty()) {
+      fs::path active_canon = fs::weakly_canonical(fs::path(active_recording_path), ec);
+      if (!ec && target == active_canon) {
+        err_msg = "Cannot delete rosbag while it is being recorded: " + bag_name;
+        return false;
+      }
+    }
+
+    for (const auto& sub : fs::recursive_directory_iterator(target, fs::directory_options::skip_permission_denied, ec)) {
+      std::error_code f_ec;
+      if (sub.is_regular_file(f_ec)) {
+        uint64_t sz = sub.file_size(f_ec);
+        if (!f_ec) freed_bytes += sz;
+      }
+    }
+
+    fs::remove_all(target, ec);
+    if (ec) {
+      err_msg = "Failed to delete '" + bag_name + "': " + ec.message();
+      return false;
+    }
+    return true;
   }
 
 } // namespace simple_slam

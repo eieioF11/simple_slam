@@ -187,6 +187,9 @@ namespace simple_slam {
 
     ManagedProcess slam_proc_;
     ManagedProcess rosbag_proc_;
+    SystemMonitor sys_monitor_;
+    system_metrics_t last_metrics_{};
+    std::chrono::steady_clock::time_point last_metrics_time_{};
     std::mutex sys_mtx_;
     std::atomic<bool> shutting_down_{false};
 
@@ -398,6 +401,7 @@ namespace simple_slam {
                                   }
                                   if (!shutting_down_) {
                                     publishSystemState();
+                                    publishRosbagList();
                                   }
                                   if (stopped) {
                                     RCLCPP_INFO(this->get_logger(), "Stopped rosbag recording: %s", saved_path.c_str());
@@ -405,6 +409,87 @@ namespace simple_slam {
                                   } else {
                                     respond(false, "Rosbag is not currently recording.");
                                   }
+                                }).detach();
+                              });
+
+      // 5.5 Rosbag 一覧取得
+      server_->registerAction({"rosbag_list", "List Rosbags", "default", "system"},
+                              [this](const std::string& raw_json, WebViewerServer::ActionResponder respond) {
+                                std::string dir = extractJsonStringField(raw_json, "dir");
+                                publishRosbagList(dir);
+                                respond(true, "Rosbag list updated.");
+                              });
+
+      // 5.6 Rosbag 削除（確認フラグ必須・複数削除対応）
+      server_->registerAction({"rosbag_delete", "Delete Rosbags", "danger", "system"},
+                              [this](const std::string& raw_json, WebViewerServer::ActionResponder respond) {
+                                if (!extractJsonBoolField(raw_json, "confirm", false)) {
+                                  respond(false, "Deletion requires confirmation.");
+                                  return;
+                                }
+                                std::string dir = extractJsonStringField(raw_json, "dir");
+                                auto names      = extractJsonStringArrayField(raw_json, "names");
+                                if (names.empty()) {
+                                  std::string single = extractJsonStringField(raw_json, "name");
+                                  if (!single.empty()) names.push_back(single);
+                                }
+                                if (names.empty()) {
+                                  respond(false, "No rosbag selected for deletion.");
+                                  return;
+                                }
+
+                                std::thread([this, dir, names = std::move(names), respond]() {
+                                  std::string target_dir = dir;
+                                  if (target_dir.empty()) {
+                                    std::lock_guard<std::mutex> lock(sys_mtx_);
+                                    target_dir = active_rosbag_dir_.empty() ? default_rosbag_dir_ : active_rosbag_dir_;
+                                  }
+                                  auto bag_st              = rosbag_proc_.getStatus();
+                                  std::string active_path  = bag_st.running ? bag_st.label : "";
+
+                                  size_t deleted_cnt       = 0;
+                                  uint64_t total_freed     = 0;
+                                  std::vector<std::string> errors;
+
+                                  for (const auto& name : names) {
+                                    uint64_t freed = 0;
+                                    std::string err;
+                                    if (deleteRosbagDirectory(target_dir, name, active_path, freed, err)) {
+                                      deleted_cnt++;
+                                      total_freed += freed;
+                                      RCLCPP_INFO(this->get_logger(), "Deleted rosbag: %s (freed %llu bytes)", name.c_str(),
+                                                  static_cast<unsigned long long>(freed));
+                                    } else {
+                                      RCLCPP_WARN(this->get_logger(), "Failed to delete rosbag '%s': %s", name.c_str(), err.c_str());
+                                      errors.push_back(err);
+                                    }
+                                  }
+
+                                  if (!shutting_down_) {
+                                    {
+                                      std::lock_guard<std::mutex> lock(sys_mtx_);
+                                      last_metrics_time_ = {};
+                                    }
+                                    publishSystemState();
+                                    publishRosbagList(target_dir);
+                                  }
+
+                                  std::ostringstream msg;
+                                  double freed_mb = static_cast<double>(total_freed) / (1024.0 * 1024.0);
+                                  msg << std::fixed << std::setprecision(1);
+                                  if (deleted_cnt > 0) {
+                                    msg << "Deleted " << deleted_cnt << " rosbag(s)";
+                                    if (freed_mb >= 1024.0) {
+                                      msg << " (freed " << (freed_mb / 1024.0) << " GB)";
+                                    } else {
+                                      msg << " (freed " << freed_mb << " MB)";
+                                    }
+                                  }
+                                  if (!errors.empty()) {
+                                    if (deleted_cnt > 0) msg << ". Errors: ";
+                                    msg << errors.front();
+                                  }
+                                  respond(deleted_cnt > 0 && errors.empty(), msg.str());
                                 }).detach();
                               });
 
@@ -460,6 +545,18 @@ namespace simple_slam {
 
       auto topics_map = this->get_topic_names_and_types();
 
+      system_metrics_t metrics;
+      {
+        std::lock_guard<std::mutex> lock(sys_mtx_);
+        auto now = std::chrono::steady_clock::now();
+        if (last_metrics_time_.time_since_epoch().count() == 0 ||
+            std::chrono::duration<double>(now - last_metrics_time_).count() >= 0.5) {
+          last_metrics_      = sys_monitor_.sample(bag_dir);
+          last_metrics_time_ = now;
+        }
+        metrics = last_metrics_;
+      }
+
       std::ostringstream ss;
       ss << "{\"type\":\"system_state\",\"launch_dir\":\"" << escapeJsonString(current_launch_dir) << "\",\"launch_files\":[";
       for (size_t i = 0; i < launch_files.size(); ++i) {
@@ -470,7 +567,19 @@ namespace simple_slam {
          << "\",\"uptime_sec\":" << slam_st.elapsed_sec << "},\"rosbag\":{\"recording\":" << (bag_st.running ? "true" : "false")
          << ",\"default_dir\":\"" << escapeJsonString(default_rosbag_dir_) << "\",\"dir\":\"" << escapeJsonString(bag_dir)
          << "\",\"output_path\":\"" << escapeJsonString(bag_st.label) << "\",\"duration_sec\":" << bag_st.elapsed_sec
-         << ",\"topic_count\":" << active_rosbag_topic_count_.load() << "},\"topics\":[";
+         << ",\"topic_count\":" << active_rosbag_topic_count_.load() << "},\"metrics\":{";
+      ss << std::fixed << std::setprecision(1);
+      ss << "\"cpu\":" << metrics.cpu_percent << ",\"cores\":[";
+      for (size_t i = 0; i < metrics.cpu_cores.size(); ++i) {
+        if (i > 0) ss << ",";
+        ss << metrics.cpu_cores[i];
+      }
+      ss << "],\"mem_used_mb\":" << metrics.mem_used_mb << ",\"mem_total_mb\":" << metrics.mem_total_mb << ",\"mem_pct\":" << metrics.mem_percent
+         << ",\"has_temp\":" << (metrics.has_temp ? "true" : "false") << ",\"temp_c\":" << metrics.cpu_temp_c
+         << ",\"disk_free_gb\":" << metrics.disk_free_gb << ",\"disk_total_gb\":" << metrics.disk_total_gb
+         << ",\"disk_pct\":" << metrics.disk_used_percent;
+      ss << std::setprecision(2);
+      ss << ",\"load\":[" << metrics.load_1m << "," << metrics.load_5m << "," << metrics.load_15m << "]},\"topics\":[";
 
       bool first_topic = true;
       for (const auto& kv : topics_map) {
@@ -482,6 +591,52 @@ namespace simple_slam {
       ss << "]}";
 
       server_->updateSystemStateJson(ss.str());
+    }
+
+    void publishRosbagList(const std::string& dir_override = "") {
+      std::string target_dir = dir_override;
+      if (target_dir.empty()) {
+        std::lock_guard<std::mutex> lock(sys_mtx_);
+        target_dir = active_rosbag_dir_.empty() ? default_rosbag_dir_ : active_rosbag_dir_;
+      }
+
+      auto bag_st             = rosbag_proc_.getStatus();
+      std::string active_path = bag_st.running ? bag_st.label : "";
+      auto bags               = scanRosbags(target_dir, active_path);
+
+      std::string expanded = expandHomePath(target_dir);
+      std::error_code ec;
+      bool dir_exists = std::filesystem::exists(expanded, ec) && std::filesystem::is_directory(expanded, ec);
+
+      uint64_t total_bytes = 0;
+      for (const auto& b : bags) total_bytes += b.size_bytes;
+
+      // Disk free space for this directory
+      std::filesystem::path sp_target(expanded);
+      while (!sp_target.empty() && !std::filesystem::exists(sp_target, ec)) {
+        auto parent = sp_target.parent_path();
+        if (parent == sp_target) break;
+        sp_target = parent;
+      }
+      if (sp_target.empty() || !std::filesystem::exists(sp_target, ec)) sp_target = "/";
+      auto si              = std::filesystem::space(sp_target, ec);
+      double disk_free_gb  = (!ec && si.capacity > 0) ? (static_cast<double>(si.available) / (1024.0 * 1024.0 * 1024.0)) : 0.0;
+      double disk_total_gb = (!ec && si.capacity > 0) ? (static_cast<double>(si.capacity) / (1024.0 * 1024.0 * 1024.0)) : 0.0;
+
+      std::ostringstream ss;
+      ss << "{\"type\":\"rosbag_list\",\"dir\":\"" << escapeJsonString(target_dir) << "\",\"resolved_dir\":\"" << escapeJsonString(expanded)
+         << "\",\"exists\":" << (dir_exists ? "true" : "false") << ",\"total_bytes\":" << total_bytes;
+      ss << std::fixed << std::setprecision(1) << ",\"disk_free_gb\":" << disk_free_gb << ",\"disk_total_gb\":" << disk_total_gb << ",\"bags\":[";
+      for (size_t i = 0; i < bags.size(); ++i) {
+        if (i > 0) ss << ",";
+        const auto& b = bags[i];
+        ss << "{\"name\":\"" << escapeJsonString(b.name) << "\",\"storage\":\"" << escapeJsonString(b.storage_type) << "\",\"modified\":\""
+           << escapeJsonString(b.modified_str) << "\",\"size_bytes\":" << b.size_bytes << ",\"file_count\":" << b.file_count
+           << ",\"has_metadata\":" << (b.has_metadata ? "true" : "false") << ",\"is_recording\":" << (b.is_recording ? "true" : "false") << "}";
+      }
+      ss << "]}";
+
+      server_->broadcastJson(ss.str());
     }
 
     Eigen::Matrix4f lookupMapToOdom() const {

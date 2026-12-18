@@ -13,6 +13,7 @@
     { id: "split",  label: "Split 3D", pane: "pane-3d",   layout: "split"  },
     { id: "grid",   label: "2D Grid",  pane: "pane-grid", layout: null     },
     { id: "logs",   label: "Logs",     pane: "pane-logs", layout: null     },
+    { id: "bags",   label: "Rosbags",  pane: "pane-bags", layout: null     },
   ];
 
   // クライアント側の上部タブ型ボタン定義（独自ボタンを追加しやすい構造）
@@ -129,6 +130,21 @@
       knownTopics: new Set(),
       topicSearch: "",
       dirInitialized: false,
+      metrics: null,
+      cpuHistory: [],
+      memHistory: [],
+      bagMgr: {
+        dir: "~/rosbag",
+        resolvedDir: "",
+        exists: true,
+        bags: [],
+        totalBytes: 0,
+        diskFreeGb: 0,
+        diskTotalGb: 0,
+        selected: new Set(),
+        search: "",
+        pendingDeleteNames: [],
+      },
     },
   };
 
@@ -1026,6 +1042,10 @@
       document.getElementById("log-drawer").classList.remove("open");
       refreshClientButtons();
       renderLogsFull();
+    } else if (tab.id === "bags") {
+      document.getElementById("log-drawer").classList.remove("open");
+      refreshClientButtons();
+      requestRosbagList();
     }
     resizeAllCanvases();
   }
@@ -1169,6 +1189,18 @@
       state.layers[key] = e.target.checked;
     });
   }
+
+  document.getElementById("layer-jsk").addEventListener("change", (e) => {
+    document.getElementById("jsk-overlay").classList.toggle("hidden", !e.target.checked);
+  });
+
+  document.getElementById("jsk-overlay").addEventListener("click", (e) => {
+    e.stopPropagation();
+    togglePopover("popover-sysmon", "btn-sysmon-panel", () => {
+      updateSysmonUi();
+      requestAnimationFrame(renderSysmonChart);
+    });
+  });
 
   document.getElementById("btn-grid-fit").addEventListener("click", () => grid2d.fitToView());
 
@@ -1378,6 +1410,9 @@
       case "system_state":
         handleSystemState(msg);
         break;
+      case "rosbag_list":
+        handleRosbagList(msg);
+        break;
       case "viewer_reset":
         clearViewerDisplay();
         break;
@@ -1420,9 +1455,12 @@
         } else if (msg.id === "system_shutdown") {
           document.getElementById("btn-shutdown-confirm").disabled = false;
           if (msg.success) closeShutdownModal();
+        } else if (msg.id === "rosbag_delete") {
+          document.getElementById("btn-delbag-confirm").disabled = false;
+          closeDeleteBagsModal();
         }
         // Refresh actions don't need noisy toasts unless explicitly triggered or failed
-        if (msg.id === "refresh_topics" && msg.success) {
+        if ((msg.id === "refresh_topics" || msg.id === "rosbag_list") && msg.success) {
           break;
         }
         if (msg.id === "refresh_launch_files" && msg.success && !state.system.showLaunchToast) {
@@ -1501,6 +1539,7 @@
     document.querySelectorAll(".top-popover").forEach((el) => el.classList.add("hidden"));
     document.getElementById("btn-slam-panel").classList.remove("active");
     document.getElementById("btn-rosbag-panel").classList.remove("active");
+    document.getElementById("btn-sysmon-panel").classList.remove("active");
   }
 
   function handleSystemState(msg) {
@@ -1537,7 +1576,10 @@
       state.system.rosbag = msg.rosbag;
       if (!state.system.dirInitialized) {
         const savedDir = localStorage.getItem("simple_slam_rosbag_dir");
-        document.getElementById("bag-dir-input").value = savedDir || msg.rosbag.default_dir || "~/rosbag";
+        const initDir = savedDir || msg.rosbag.default_dir || "~/rosbag";
+        document.getElementById("bag-dir-input").value = initDir;
+        document.getElementById("bagmgr-dir-input").value = initDir;
+        state.system.bagMgr.dir = initDir;
         state.system.dirInitialized = true;
       }
     }
@@ -1559,6 +1601,16 @@
       renderTopicList();
     }
     updateRosbagUi();
+
+    // 5. System Resource Metrics (CPU / Memory / Temp / Disk)
+    if (msg.metrics) {
+      state.system.metrics = msg.metrics;
+      state.system.cpuHistory.push(Number(msg.metrics.cpu) || 0);
+      state.system.memHistory.push(Number(msg.metrics.mem_pct) || 0);
+      if (state.system.cpuHistory.length > 60) state.system.cpuHistory.shift();
+      if (state.system.memHistory.length > 60) state.system.memHistory.shift();
+      updateSysmonUi();
+    }
   }
 
   function renderLaunchDropdown() {
@@ -1702,6 +1754,197 @@
     });
   }
 
+  // JSK PieChart SVG Gauge Builder & Updater
+  const JSK_ARC_RADIUS = 31;
+  const JSK_ARC_CIRC = 2 * Math.PI * JSK_ARC_RADIUS;
+  const JSK_GAUGES = [
+    { key: "cpu",  label: "CPU"  },
+    { key: "mem",  label: "MEM"  },
+    { key: "temp", label: "TEMP" },
+    { key: "disk", label: "DISK" },
+  ];
+
+  function initJskPieContainer(containerId) {
+    const box = document.getElementById(containerId);
+    if (!box) return;
+    box.innerHTML = "";
+    for (const g of JSK_GAUGES) {
+      const wrap = document.createElement("div");
+      wrap.className = "jsk-pie";
+      wrap.dataset.gaugeKey = g.key;
+      wrap.innerHTML = `
+        <svg viewBox="0 0 100 116" aria-label="${g.label}">
+          <circle class="jsk-pie-outer" cx="50" cy="48" r="42" />
+          <circle class="jsk-pie-track" cx="50" cy="48" r="${JSK_ARC_RADIUS}" />
+          <circle class="jsk-pie-arc" cx="50" cy="48" r="${JSK_ARC_RADIUS}"
+            stroke-dasharray="${JSK_ARC_CIRC.toFixed(2)}"
+            stroke-dashoffset="${JSK_ARC_CIRC.toFixed(2)}"
+            transform="rotate(-90 50 48)" />
+          <text class="jsk-pie-val" x="50" y="48">--</text>
+          <text class="jsk-pie-label" x="50" y="108">${g.label}</text>
+        </svg>
+      `;
+      box.appendChild(wrap);
+    }
+  }
+
+  function updateJskPie(key, fraction, text, severity, visible = true) {
+    const clamped = Math.min(1, Math.max(0, Number(fraction) || 0));
+    const offset = JSK_ARC_CIRC * (1 - clamped);
+    document.querySelectorAll(`.jsk-pie[data-gauge-key="${key}"]`).forEach((el) => {
+      el.style.display = visible ? "" : "none";
+      el.classList.remove("warn", "hot");
+      if (severity === "warn") el.classList.add("warn");
+      else if (severity === "hot") el.classList.add("hot");
+      const arc = el.querySelector(".jsk-pie-arc");
+      const val = el.querySelector(".jsk-pie-val");
+      if (arc) arc.setAttribute("stroke-dashoffset", offset.toFixed(2));
+      if (val) val.textContent = text;
+    });
+  }
+
+  function updateSysmonUi() {
+    const m = state.system.metrics;
+    if (!m) return;
+
+    const cpu = Number(m.cpu) || 0;
+    const memPct = Number(m.mem_pct) || 0;
+    const memUsedGb = (Number(m.mem_used_mb) || 0) / 1024;
+    const memTotalGb = (Number(m.mem_total_mb) || 0) / 1024;
+    const diskFreeGb = Number(m.disk_free_gb) || 0;
+    const diskTotalGb = Number(m.disk_total_gb) || 0;
+    const diskPct = Number(m.disk_pct) || 0;
+    const hasTemp = Boolean(m.has_temp);
+    const tempC = Number(m.temp_c) || 0;
+
+    // Top bar compact label & severity dot
+    const dotTop = document.getElementById("dot-sysmon");
+    const lblTop = document.getElementById("label-sysmon-btn");
+    const cpuSev = cpu >= 90 ? "hot" : cpu >= 75 ? "warn" : "";
+    const memSev = memPct >= 90 ? "hot" : memPct >= 80 ? "warn" : "";
+    const tempSev = tempC >= 80 ? "hot" : tempC >= 70 ? "warn" : "";
+    const diskSev = diskPct >= 92 ? "hot" : diskPct >= 82 ? "warn" : "";
+    const sev = (cpuSev === "hot" || memSev === "hot" || (hasTemp && tempSev === "hot"))
+      ? "hot"
+      : (cpuSev === "warn" || memSev === "warn" || (hasTemp && tempSev === "warn")) ? "warn" : "running";
+    dotTop.className = "mini-dot " + sev;
+    lblTop.textContent = `CPU ${Math.round(cpu)}% · MEM ${Math.round(memPct)}%`;
+
+    // Update JSK-style PieCharts (both 3D overlay and System Monitor popover)
+    updateJskPie("cpu",  cpu / 100,    `${Math.round(cpu)}%`,    cpuSev,  true);
+    updateJskPie("mem",  memPct / 100, `${Math.round(memPct)}%`, memSev,  true);
+    updateJskPie("temp", tempC / 100,  `${Math.round(tempC)}°`,  tempSev, hasTemp);
+    updateJskPie("disk", diskPct / 100,`${Math.round(diskPct)}%`,diskSev, true);
+
+    // Telemetry HUD Sys row
+    const tempSuffix = hasTemp ? ` / ${tempC.toFixed(0)}°C` : "";
+    document.getElementById("stat-sys").textContent = `CPU ${cpu.toFixed(0)}% / MEM ${memPct.toFixed(0)}%${tempSuffix}`;
+    updateHudSummary();
+
+    // Popover details
+    const cores = Array.isArray(m.cores) ? m.cores : [];
+    document.getElementById("sysmon-cpu-val").textContent = `${cpu.toFixed(1)}% (${cores.length} cores)`;
+    document.getElementById("sysmon-mem-val").textContent = `${memUsedGb.toFixed(1)} / ${memTotalGb.toFixed(1)} GB`;
+    document.getElementById("sysmon-disk-val").textContent = `${diskFreeGb.toFixed(1)} / ${diskTotalGb.toFixed(1)} GB`;
+
+    const tempRow = document.getElementById("sysmon-temp-row");
+    if (hasTemp) {
+      tempRow.style.display = "";
+      const tempValEl = document.getElementById("sysmon-temp-val");
+      tempValEl.textContent = `${tempC.toFixed(1)} °C`;
+      tempValEl.style.color = tempC >= 80 ? "#f87171" : tempC >= 70 ? "#fbbf24" : "";
+    } else {
+      tempRow.style.display = "none";
+    }
+
+    if (Array.isArray(m.load) && m.load.length === 3) {
+      document.getElementById("sysmon-load-val").textContent =
+        `${Number(m.load[0]).toFixed(2)} / ${Number(m.load[1]).toFixed(2)} / ${Number(m.load[2]).toFixed(2)}`;
+    }
+
+    // Per-core bars
+    const coresBox = document.getElementById("sysmon-cores");
+    if (cores.length > 0) {
+      if (coresBox.childElementCount !== cores.length) {
+        coresBox.innerHTML = "";
+        for (let i = 0; i < cores.length; i++) {
+          const cell = document.createElement("div");
+          cell.className = "core-cell";
+          cell.innerHTML = `<div class="core-head"><span>C${i}</span><span class="c-pct">0%</span></div><div class="core-bar"><div class="c-fill" style="width:0%"></div></div>`;
+          coresBox.appendChild(cell);
+        }
+      }
+      for (let i = 0; i < cores.length; i++) {
+        const val = Math.min(100, Math.max(0, Number(cores[i]) || 0));
+        const cell = coresBox.children[i];
+        cell.querySelector(".c-pct").textContent = `${Math.round(val)}%`;
+        const fill = cell.querySelector(".c-fill");
+        fill.style.width = `${val}%`;
+        fill.style.background = val >= 90 ? "#ef4444" : val >= 75 ? "#f59e0b" : "#19d8cc";
+      }
+    }
+
+    // Render 60s history chart if popover is visible
+    if (!document.getElementById("popover-sysmon").classList.contains("hidden")) {
+      renderSysmonChart();
+    }
+  }
+
+  function renderSysmonChart() {
+    const canvas = document.getElementById("canvas-sysmon");
+    if (!canvas) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(100, Math.floor((canvas.clientWidth || 316) * dpr));
+    const h = Math.max(60, Math.floor((canvas.clientHeight || 86) * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, w, h);
+
+    // Subtle horizontal guide lines (25%, 50%, 75%)
+    ctx.strokeStyle = "rgba(139, 152, 173, 0.16)";
+    ctx.lineWidth = 1;
+    for (const frac of [0.25, 0.5, 0.75]) {
+      const y = Math.round(h * frac) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
+    }
+
+    const drawSeries = (arr, strokeColor, fillColor) => {
+      if (arr.length < 2) return;
+      const maxPts = 60;
+      const stepX = w / (maxPts - 1);
+      const offset = maxPts - arr.length;
+
+      ctx.beginPath();
+      for (let i = 0; i < arr.length; i++) {
+        const x = (offset + i) * stepX;
+        const y = h - (Math.min(100, Math.max(0, arr[i])) / 100) * (h - 6 * dpr) - 3 * dpr;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = 1.8 * dpr;
+      ctx.stroke();
+
+      if (fillColor) {
+        ctx.lineTo(w, h);
+        ctx.lineTo(offset * stepX, h);
+        ctx.closePath();
+        ctx.fillStyle = fillColor;
+        ctx.fill();
+      }
+    };
+
+    drawSeries(state.system.memHistory, "#22c55e", "rgba(34, 197, 94, 0.10)");
+    drawSeries(state.system.cpuHistory, "#19d8cc", "rgba(25, 216, 204, 0.16)");
+  }
+
   function openShutdownModal() {
     closeAllPopovers();
     const lines = [];
@@ -1728,6 +1971,14 @@
     togglePopover("popover-rosbag", "btn-rosbag-panel", () => sendServerAction("refresh_topics"));
   });
 
+  document.getElementById("btn-sysmon-panel").addEventListener("click", (e) => {
+    e.stopPropagation();
+    togglePopover("popover-sysmon", "btn-sysmon-panel", () => {
+      updateSysmonUi();
+      requestAnimationFrame(renderSysmonChart);
+    });
+  });
+
   document.querySelectorAll("[data-close-popover]").forEach((btn) => {
     btn.addEventListener("click", closeAllPopovers);
   });
@@ -1742,6 +1993,7 @@
     if (e.key === "Escape") {
       closeAllPopovers();
       closeShutdownModal();
+      closeDeleteBagsModal();
     }
   });
 
@@ -1849,7 +2101,223 @@
     sendServerAction("system_shutdown", { confirm: true });
   });
 
+  // =========================================================================
+  // 8.6 Rosbag Management Tab (List & Delete)
+  // =========================================================================
+  function formatBytes(bytes) {
+    const b = Math.max(0, Number(bytes) || 0);
+    if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+    if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${b} B`;
+  }
+
+  function requestRosbagList() {
+    const dirInput = document.getElementById("bagmgr-dir-input");
+    const dir = (dirInput.value || localStorage.getItem("simple_slam_rosbag_dir") || "~/rosbag").trim();
+    dirInput.value = dir;
+    state.system.bagMgr.dir = dir;
+    localStorage.setItem("simple_slam_rosbag_dir", dir);
+    sendServerAction("rosbag_list", { dir });
+  }
+
+  function handleRosbagList(msg) {
+    const mgr = state.system.bagMgr;
+    mgr.dir = msg.dir || mgr.dir;
+    mgr.resolvedDir = msg.resolved_dir || mgr.dir;
+    mgr.exists = Boolean(msg.exists);
+    mgr.bags = Array.isArray(msg.bags) ? msg.bags : [];
+    mgr.totalBytes = Number(msg.total_bytes) || 0;
+    mgr.diskFreeGb = Number(msg.disk_free_gb) || 0;
+    mgr.diskTotalGb = Number(msg.disk_total_gb) || 0;
+
+    // Keep only selections that still exist and are not recording
+    const validNames = new Set(mgr.bags.filter((b) => !b.is_recording).map((b) => b.name));
+    for (const n of Array.from(mgr.selected)) {
+      if (!validNames.has(n)) mgr.selected.delete(n);
+    }
+    renderRosbagList();
+  }
+
+  function updateBagMgrButtons() {
+    const cnt = state.system.bagMgr.selected.size;
+    const btn = document.getElementById("btn-bagmgr-delete-selected");
+    btn.textContent = `Delete Selected (${cnt})`;
+    btn.disabled = cnt === 0;
+  }
+
+  function renderRosbagList() {
+    const mgr = state.system.bagMgr;
+    const summaryEl = document.getElementById("bagmgr-summary");
+    const listEl = document.getElementById("bagmgr-list");
+
+    if (!mgr.exists) {
+      summaryEl.textContent = `Directory not found: ${mgr.resolvedDir}`;
+      listEl.innerHTML = `<div class="topic-empty">ディレクトリが存在しません: ${mgr.resolvedDir}</div>`;
+      updateBagMgrButtons();
+      return;
+    }
+
+    summaryEl.textContent =
+      `${mgr.resolvedDir}  |  ${mgr.bags.length} bag(s) (${formatBytes(mgr.totalBytes)})  |  Free: ${mgr.diskFreeGb.toFixed(1)} / ${mgr.diskTotalGb.toFixed(1)} GB`;
+
+    const q = mgr.search;
+    listEl.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    let visible = 0;
+
+    for (const bag of mgr.bags) {
+      if (q && !bag.name.toLowerCase().includes(q)) continue;
+      visible++;
+
+      const card = document.createElement("div");
+      card.className = "bag-card" + (mgr.selected.has(bag.name) ? " selected" : "");
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = mgr.selected.has(bag.name);
+      cb.disabled = bag.is_recording;
+      cb.addEventListener("change", () => {
+        if (cb.checked) mgr.selected.add(bag.name);
+        else mgr.selected.delete(bag.name);
+        card.classList.toggle("selected", cb.checked);
+        updateBagMgrButtons();
+      });
+
+      const info = document.createElement("div");
+      info.className = "bag-card-info";
+      info.addEventListener("click", () => {
+        if (bag.is_recording) return;
+        cb.checked = !cb.checked;
+        cb.dispatchEvent(new Event("change"));
+      });
+
+      const title = document.createElement("div");
+      title.className = "bag-card-title";
+
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "bag-name";
+      nameSpan.textContent = bag.name;
+      title.appendChild(nameSpan);
+
+      if (bag.is_recording) {
+        const recBadge = document.createElement("span");
+        recBadge.className = "bag-badge rec";
+        recBadge.textContent = "RECORDING";
+        title.appendChild(recBadge);
+      } else {
+        const stBadge = document.createElement("span");
+        stBadge.className = "bag-badge" + (bag.has_metadata ? "" : " incomplete");
+        stBadge.textContent = bag.has_metadata ? (bag.storage || "bag") : "incomplete";
+        title.appendChild(stBadge);
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "bag-meta";
+      meta.innerHTML = `<span class="bag-size">${formatBytes(bag.size_bytes)}</span><span>${bag.file_count} files</span><span>${bag.modified || "-"}</span>`;
+
+      info.appendChild(title);
+      info.appendChild(meta);
+
+      const delBtn = document.createElement("button");
+      delBtn.className = "mini-btn danger";
+      delBtn.textContent = "Delete";
+      delBtn.disabled = bag.is_recording;
+      delBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openDeleteBagsModal([bag.name]);
+      });
+
+      card.appendChild(cb);
+      card.appendChild(info);
+      card.appendChild(delBtn);
+      frag.appendChild(card);
+    }
+
+    if (visible === 0) {
+      const empty = document.createElement("div");
+      empty.className = "topic-empty";
+      empty.textContent = mgr.bags.length === 0 ? "このディレクトリに rosbag はありません。" : "条件に一致する rosbag がありません。";
+      listEl.appendChild(empty);
+    } else {
+      listEl.appendChild(frag);
+    }
+    updateBagMgrButtons();
+  }
+
+  function openDeleteBagsModal(names) {
+    if (!names || names.length === 0) return;
+    const mgr = state.system.bagMgr;
+    mgr.pendingDeleteNames = names.slice();
+    const byName = new Map(mgr.bags.map((b) => [b.name, b]));
+    let totalBytes = 0;
+    const lines = names.map((n) => {
+      const b = byName.get(n);
+      if (b) totalBytes += b.size_bytes;
+      return `• ${n} (${b ? formatBytes(b.size_bytes) : "?"})`;
+    });
+    document.getElementById("delbag-warn-text").textContent =
+      `${names.length} 件の rosbag（合計 ${formatBytes(totalBytes)}）を完全に削除しますか？`;
+    document.getElementById("delbag-target-list").textContent = lines.join("\n");
+    document.getElementById("btn-delbag-confirm").disabled = false;
+    document.getElementById("modal-delete-bags").classList.remove("hidden");
+  }
+
+  function closeDeleteBagsModal() {
+    document.getElementById("modal-delete-bags").classList.add("hidden");
+    state.system.bagMgr.pendingDeleteNames = [];
+  }
+
+  document.getElementById("btn-bagmgr-refresh").addEventListener("click", requestRosbagList);
+  document.getElementById("bagmgr-dir-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") requestRosbagList();
+  });
+  document.getElementById("bagmgr-search").addEventListener("input", (e) => {
+    state.system.bagMgr.search = e.target.value.toLowerCase();
+    renderRosbagList();
+  });
+  document.getElementById("btn-bagmgr-select-all").addEventListener("click", () => {
+    const mgr = state.system.bagMgr;
+    const q = mgr.search;
+    for (const b of mgr.bags) {
+      if (b.is_recording) continue;
+      if (q && !b.name.toLowerCase().includes(q)) continue;
+      mgr.selected.add(b.name);
+    }
+    renderRosbagList();
+  });
+  document.getElementById("btn-bagmgr-clear-sel").addEventListener("click", () => {
+    state.system.bagMgr.selected.clear();
+    renderRosbagList();
+  });
+  document.getElementById("btn-bagmgr-delete-selected").addEventListener("click", () => {
+    const names = Array.from(state.system.bagMgr.selected);
+    openDeleteBagsModal(names);
+  });
+
+  document.getElementById("btn-delbag-close").addEventListener("click", closeDeleteBagsModal);
+  document.getElementById("btn-delbag-cancel").addEventListener("click", closeDeleteBagsModal);
+  document.getElementById("modal-delete-bags").addEventListener("click", (e) => {
+    if (e.target.id === "modal-delete-bags") closeDeleteBagsModal();
+  });
+  document.getElementById("btn-delbag-confirm").addEventListener("click", () => {
+    const names = state.system.bagMgr.pendingDeleteNames;
+    if (!names || names.length === 0) return;
+    document.getElementById("btn-delbag-confirm").disabled = true;
+    sendServerAction("rosbag_delete", {
+      dir: state.system.bagMgr.dir,
+      names,
+      confirm: true,
+    });
+  });
+
   let lastFpsVal = 0;
+
+  function updateHudSummary() {
+    const cpuPart = state.system.metrics ? `CPU ${Math.round(state.system.metrics.cpu)}% • ` : "";
+    document.getElementById("hud-summary").textContent =
+      `${cpuPart}(${state.robotPos[0].toFixed(1)}, ${state.robotPos[1].toFixed(1)}) • G:${state.counts.global} • ${lastFpsVal}fps`;
+  }
 
   function updateTelemetryHud() {
     document.getElementById("stat-tf").textContent = state.tfSource;
@@ -1858,8 +2326,7 @@
     document.getElementById("stat-yaw").textContent = `${((state.robotYaw * 180) / Math.PI).toFixed(1)}°`;
     document.getElementById("stat-pts").textContent =
       `G:${state.counts.global} / L:${state.counts.local} / C:${state.counts.current}`;
-    document.getElementById("hud-summary").textContent =
-      `(${state.robotPos[0].toFixed(1)}, ${state.robotPos[1].toFixed(1)}) • G:${state.counts.global} • ${lastFpsVal}fps`;
+    updateHudSummary();
   }
 
   function connectWebSocket() {
@@ -1912,8 +2379,7 @@
       const fps = Math.round((frameCount * 1000) / (now - lastFpsTime));
       lastFpsVal = fps;
       document.getElementById("stat-fps").textContent = `${fps} fps (${state.clients} cl)`;
-      document.getElementById("hud-summary").textContent =
-        `(${state.robotPos[0].toFixed(1)}, ${state.robotPos[1].toFixed(1)}) • G:${state.counts.global} • ${fps}fps`;
+      updateHudSummary();
       frameCount = 0;
       lastFpsTime = now;
     }
@@ -1924,6 +2390,8 @@
   // Boot
   buildViewTabs();
   buildClientButtons();
+  initJskPieContainer("jsk-overlay");
+  initJskPieContainer("sysmon-pies");
   // On small screens, hide control panel and collapse telemetry HUD by default to maximize 3D space
   if (window.innerWidth <= 800) {
     document.getElementById("controls-panel").classList.add("hidden");

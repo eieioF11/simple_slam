@@ -34,6 +34,10 @@
             <span class="mini-dot" id="dot-rosbag"></span>
             <span id="label-rosbag-btn">Rosbag</span>
           </button>
+          <button class="tab-action-btn" id="btn-sysmon-panel" title="CPU / Memory / Temp / Disk Monitor">
+            <span class="mini-dot" id="dot-sysmon"></span>
+            <span id="label-sysmon-btn">CPU --%</span>
+          </button>
         </div>
         <div class="tab-group" id="server-actions"></div>
         <div class="tab-group" id="client-actions"></div>
@@ -115,6 +119,52 @@
       </div>
     </div>
 
+    <!-- System Resource Monitor Popover (CPU / Memory / Temp / Disk) -->
+    <div class="top-popover hidden" id="popover-sysmon" role="dialog" aria-label="System Monitor">
+      <div class="popover-header">
+        <span>System Monitor</span>
+        <button class="icon-btn" data-close-popover="popover-sysmon">&times;</button>
+      </div>
+      <div class="popover-body">
+        <div class="jsk-pies-grid" id="sysmon-pies"></div>
+
+        <div class="sysmon-chart-wrap">
+          <canvas id="canvas-sysmon" width="316" height="86"></canvas>
+          <div class="sysmon-legend">
+            <span><i class="legend-dot cpu"></i>CPU</span>
+            <span><i class="legend-dot mem"></i>MEM</span>
+          </div>
+        </div>
+
+        <div class="metric-block">
+          <div class="metric-row">
+            <span class="metric-label">CPU Cores</span>
+            <span class="metric-val" id="sysmon-cpu-val">--%</span>
+          </div>
+          <div class="cores-grid" id="sysmon-cores"></div>
+        </div>
+
+        <div class="sysmon-details-grid">
+          <div class="sysmon-kv">
+            <span class="hud-key">Memory</span>
+            <span class="metric-val" id="sysmon-mem-val">-- / -- GB</span>
+          </div>
+          <div class="sysmon-kv">
+            <span class="hud-key">Disk (Rosbag)</span>
+            <span class="metric-val" id="sysmon-disk-val">-- GB free</span>
+          </div>
+          <div class="sysmon-kv" id="sysmon-temp-row">
+            <span class="hud-key">Temp</span>
+            <span class="metric-val" id="sysmon-temp-val">-- °C</span>
+          </div>
+          <div class="sysmon-kv">
+            <span class="hud-key">Load (1/5/15m)</span>
+            <span class="metric-val" id="sysmon-load-val">-- / -- / --</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- Shutdown Confirmation Modal -->
     <div class="modal-backdrop hidden" id="modal-shutdown" role="dialog" aria-modal="true" aria-labelledby="shutdown-modal-title">
       <div class="modal-dialog">
@@ -134,6 +184,25 @@
       </div>
     </div>
 
+    <!-- Delete Rosbag Confirmation Modal -->
+    <div class="modal-backdrop hidden" id="modal-delete-bags" role="dialog" aria-modal="true" aria-labelledby="delete-bags-modal-title">
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <span id="delete-bags-modal-title">Rosbag 削除の確認</span>
+          <button class="icon-btn" id="btn-delbag-close">&times;</button>
+        </div>
+        <div class="modal-body">
+          <p class="modal-warn" id="delbag-warn-text">選択した rosbag を完全に削除します。よろしいですか？</p>
+          <p class="modal-note">この操作は元に戻せません。</p>
+          <div class="modal-status-box delbag-target-list" id="delbag-target-list"></div>
+        </div>
+        <div class="modal-footer">
+          <button class="solid-btn" id="btn-delbag-cancel">キャンセル</button>
+          <button class="solid-btn danger" id="btn-delbag-confirm">削除を実行</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Main Workspace -->
     <main class="workspace">
       <!-- 3D View Container (Global / Local / Split) -->
@@ -149,6 +218,9 @@
           </div>
         </div>
 
+        <!-- JSK-style PieChart Overlay HUD on 3D Viewport -->
+        <div class="jsk-overlay" id="jsk-overlay" title="Click for detailed System Monitor"></div>
+
         <!-- Bottom-Left Compact Telemetry HUD (tap on mobile to collapse/expand) -->
         <div class="hud-telemetry" id="hud-telemetry" title="Tap to toggle compact view">
           <div class="hud-summary" id="hud-summary">0.00, 0.00 &bull; -- fps</div>
@@ -157,6 +229,7 @@
             <div class="hud-row"><span class="hud-key">Pos</span><span class="hud-val" id="stat-pos">0.00, 0.00, 0.00</span></div>
             <div class="hud-row"><span class="hud-key">Yaw</span><span class="hud-val" id="stat-yaw">0.0°</span></div>
             <div class="hud-row"><span class="hud-key">Pts</span><span class="hud-val" id="stat-pts">G:0 / L:0 / C:0</span></div>
+            <div class="hud-row"><span class="hud-key">Sys</span><span class="hud-val" id="stat-sys">CPU --% / MEM --%</span></div>
             <div class="hud-row"><span class="hud-key">FPS</span><span class="hud-val" id="stat-fps">--</span></div>
           </div>
         </div>
@@ -211,6 +284,7 @@
             <label class="ctrl-check"><input type="checkbox" id="layer-grid2d" checked /> 2D Occupancy Plane</label>
             <label class="ctrl-check"><input type="checkbox" id="layer-floor" checked /> Ground Reference Grid</label>
             <label class="ctrl-check"><input type="checkbox" id="layer-axes" checked /> TF Axes (map / base / odom)</label>
+            <label class="ctrl-check"><input type="checkbox" id="layer-jsk" checked /> JSK PieChart Overlay</label>
             <div class="ctrl-divider"></div>
             <div class="ctrl-hint">
               PC: Left Rotate &bull; Right/Shift Pan &bull; Wheel Zoom<br />
@@ -244,6 +318,29 @@
           <button class="mini-btn" id="btn-log-clear">Clear</button>
         </div>
         <div class="log-list" id="log-list-full"></div>
+      </section>
+
+      <!-- Rosbag Management Tab -->
+      <section class="view-pane" id="pane-bags">
+        <div class="bagmgr-toolbar">
+          <div class="bagmgr-dir-row">
+            <label for="bagmgr-dir-input">Dir</label>
+            <input type="text" id="bagmgr-dir-input" value="~/rosbag" placeholder="~/rosbag" />
+            <button class="mini-btn" id="btn-bagmgr-refresh" title="Reload rosbag directory">&#x21bb; Reload</button>
+          </div>
+          <div class="bagmgr-actions-row">
+            <input type="text" id="bagmgr-search" class="log-search" placeholder="Filter rosbag name..." />
+            <div class="bagmgr-btn-group">
+              <button class="mini-btn" id="btn-bagmgr-select-all">Select All</button>
+              <button class="mini-btn" id="btn-bagmgr-clear-sel">Clear</button>
+              <button class="mini-btn danger" id="btn-bagmgr-delete-selected" disabled>Delete Selected (0)</button>
+            </div>
+          </div>
+          <div class="bagmgr-summary" id="bagmgr-summary">Loading...</div>
+        </div>
+        <div class="bagmgr-list" id="bagmgr-list">
+          <div class="topic-empty">Rosbags タブを開くとディレクトリを読み込みます...</div>
+        </div>
       </section>
 
       <!-- Collapsible Bottom Log Drawer (for peeking logs in 3D/2D views) -->
