@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <fcntl.h>
@@ -350,32 +351,57 @@ namespace simple_slam {
     }
   };
 
+  inline int runCommandCapture(const std::string& cmd, std::string& output) {
+    output.clear();
+    std::string full_cmd = cmd + " 2>&1";
+    FILE* fp             = ::popen(full_cmd.c_str(), "r");
+    if (!fp) return -1;
+    char buf[256];
+    while (::fgets(buf, sizeof(buf), fp) != nullptr) {
+      output += buf;
+    }
+    int status = ::pclose(fp);
+    while (!output.empty() && (output.back() == '\n' || output.back() == '\r')) {
+      output.pop_back();
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : status;
+  }
+
   inline bool executeShutdownCommand(const std::string& custom_cmd, std::string& out_msg) {
+    std::string cmd_out;
     if (!custom_cmd.empty()) {
-      int rc = std::system(custom_cmd.c_str());
+      int rc = runCommandCapture(custom_cmd, cmd_out);
       if (rc == 0) {
         out_msg = "Shutdown command executed: " + custom_cmd;
         return true;
       }
-      out_msg = "Shutdown command failed (exit=" + std::to_string(rc) + "): " + custom_cmd;
+      out_msg = "Shutdown command failed (exit=" + std::to_string(rc) + "): " + custom_cmd + (cmd_out.empty() ? "" : " [" + cmd_out + "]");
       return false;
     }
 
-    // Try non-interactive shutdown commands without blocking on password prompts
-    if (std::system("sudo -n shutdown -h now >/dev/null 2>&1") == 0) {
-      out_msg = "System shutdown initiated via sudo shutdown.";
-      return true;
-    }
-    if (std::system("sudo -n poweroff >/dev/null 2>&1") == 0) {
-      out_msg = "System shutdown initiated via sudo poweroff.";
-      return true;
-    }
-    if (std::system("systemctl poweroff --no-ask-password >/dev/null 2>&1") == 0) {
-      out_msg = "System shutdown initiated via systemctl poweroff.";
-      return true;
+    const std::vector<std::string> candidates = {
+        "sudo -n /usr/sbin/shutdown -h now",
+        "sudo -n /usr/sbin/poweroff",
+        "sudo -n /usr/bin/systemctl poweroff",
+        "systemctl poweroff --no-ask-password",
+    };
+
+    std::string last_err;
+    for (const auto& cmd : candidates) {
+      int rc = runCommandCapture(cmd, cmd_out);
+      if (rc == 0) {
+        out_msg = "System shutdown initiated via: " + cmd;
+        return true;
+      }
+      if (!cmd_out.empty()) {
+        last_err = cmd + " -> " + cmd_out;
+      }
     }
 
-    out_msg = "Failed to execute shutdown (permission denied). Configure passwordless sudo for shutdown or set web_viewer.shutdown_command.";
+    out_msg = "Failed to execute shutdown (permission denied).";
+    if (!last_err.empty()) {
+      out_msg += " Last error: " + last_err;
+    }
     return false;
   }
 
