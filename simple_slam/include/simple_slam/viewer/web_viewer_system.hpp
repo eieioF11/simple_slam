@@ -361,17 +361,17 @@ namespace simple_slam {
       return false;
     }
 
-    // Try standard Linux poweroff commands without interactive password prompt
-    if (std::system("systemctl poweroff 2>/dev/null") == 0) {
-      out_msg = "System shutdown initiated via systemctl poweroff.";
-      return true;
-    }
-    if (std::system("sudo -n shutdown -h now 2>/dev/null") == 0) {
+    // Try non-interactive shutdown commands without blocking on password prompts
+    if (std::system("sudo -n shutdown -h now >/dev/null 2>&1") == 0) {
       out_msg = "System shutdown initiated via sudo shutdown.";
       return true;
     }
-    if (std::system("sudo -n poweroff 2>/dev/null") == 0) {
+    if (std::system("sudo -n poweroff >/dev/null 2>&1") == 0) {
       out_msg = "System shutdown initiated via sudo poweroff.";
+      return true;
+    }
+    if (std::system("systemctl poweroff --no-ask-password >/dev/null 2>&1") == 0) {
+      out_msg = "System shutdown initiated via systemctl poweroff.";
       return true;
     }
 
