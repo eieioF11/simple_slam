@@ -13,6 +13,10 @@
       # 例: "/home/f11/ros2_ws/src/simple_slam/simple_slam/launch"
       launch_dir: ""
 
+      # パラメータ YAML ファイルを読み書きするディレクトリ
+      # 空文字の場合は simple_slam の config ディレクトリを自動検出します
+      config_dir: ""
+
       # rosbag のデフォルト保存ディレクトリ
       default_rosbag_dir: "~/rosbag"
 

@@ -61,8 +61,10 @@ namespace simple_slam {
       }
 
       custom_launch_dir_ = param<std::string>("web_viewer.launch_dir", "");
+      custom_config_dir_ = param<std::string>("web_viewer.config_dir", "");
       if (!pkg_share_dir.empty()) {
         default_launch_dir_ = pkg_share_dir + "/launch";
+        default_config_dir_ = pkg_share_dir + "/config";
       }
 
       default_rosbag_dir_ = param<std::string>("web_viewer.default_rosbag_dir", "~/rosbag");
@@ -194,6 +196,8 @@ namespace simple_slam {
 
     std::string custom_launch_dir_;
     std::string default_launch_dir_;
+    std::string custom_config_dir_;
+    std::string default_config_dir_;
     std::string default_rosbag_dir_;
     std::string active_rosbag_dir_;
     std::atomic<size_t> active_rosbag_topic_count_{0};
@@ -245,13 +249,117 @@ namespace simple_slam {
       if (!custom.empty()) {
         dirs.push_back(custom);
       }
+      if (const char* ws = std::getenv("ROS_WORKSPACE"); ws && ws[0] != '\0') {
+        dirs.push_back(std::string(ws) + "/src/simple_slam/simple_slam/launch");
+        dirs.push_back(std::string(ws) + "/src/simple_slam/launch");
+        dirs.push_back(std::string(ws) + "/install/simple_slam/share/simple_slam/launch");
+      }
+      if (const char* ws = std::getenv("ROS_WS"); ws && ws[0] != '\0') {
+        dirs.push_back(std::string(ws) + "/src/simple_slam/simple_slam/launch");
+        dirs.push_back(std::string(ws) + "/install/simple_slam/share/simple_slam/launch");
+      }
       if (!default_launch_dir_.empty()) {
         dirs.push_back(default_launch_dir_);
       }
       // ワークスペースの標準パスもフォールバックとして探索
       dirs.push_back("~/ros2_ws/src/simple_slam/simple_slam/launch");
+      dirs.push_back("simple_slam/launch");
       dirs.push_back("launch");
       return dirs;
+    }
+
+    std::vector<std::string> getConfigSearchDirs() {
+      std::vector<std::string> dirs;
+      std::string custom;
+      {
+        std::lock_guard<std::mutex> lock(sys_mtx_);
+        custom = custom_config_dir_;
+      }
+      if (!custom.empty()) {
+        dirs.push_back(custom);
+      }
+      if (const char* ws = std::getenv("ROS_WORKSPACE"); ws && ws[0] != '\0') {
+        dirs.push_back(std::string(ws) + "/src/simple_slam/simple_slam/config");
+        dirs.push_back(std::string(ws) + "/src/simple_slam/config");
+        dirs.push_back(std::string(ws) + "/install/simple_slam/share/simple_slam/config");
+      }
+      if (const char* ws = std::getenv("ROS_WS"); ws && ws[0] != '\0') {
+        dirs.push_back(std::string(ws) + "/src/simple_slam/simple_slam/config");
+        dirs.push_back(std::string(ws) + "/install/simple_slam/share/simple_slam/config");
+      }
+      if (!default_config_dir_.empty()) {
+        dirs.push_back(default_config_dir_);
+      }
+      dirs.push_back("~/ros2_ws/src/simple_slam/simple_slam/config");
+      dirs.push_back("simple_slam/config");
+      dirs.push_back("config");
+      return dirs;
+    }
+
+    std::string resolveConfigFilePath(const std::string& rel_file) {
+      auto files = scanConfigFiles(getConfigSearchDirs());
+      for (const auto& f : files) {
+        if (f.rel_path == rel_file) return f.full_path;
+      }
+      return "";
+    }
+
+    void publishConfigList() {
+      auto search_dirs = getConfigSearchDirs();
+      auto files       = scanConfigFiles(search_dirs);
+      std::string cur_dir;
+      {
+        std::lock_guard<std::mutex> lock(sys_mtx_);
+        cur_dir = custom_config_dir_;
+      }
+      if (cur_dir.empty() && !files.empty()) {
+        // Show the real config root where the first YAML was discovered
+        namespace fs = std::filesystem;
+        fs::path fp(files.front().full_path);
+        fs::path rp(files.front().rel_path);
+        size_t depth = 0;
+        for (auto it = rp.begin(); it != rp.end(); ++it) ++depth;
+        for (size_t i = 0; i < depth; ++i) fp = fp.parent_path();
+        cur_dir = fp.string();
+      } else if (cur_dir.empty()) {
+        cur_dir = default_config_dir_;
+      }
+
+      RCLCPP_INFO(this->get_logger(), "Scanned config YAML files: %zu (dir=%s)", files.size(), cur_dir.c_str());
+
+      std::ostringstream ss;
+      ss << "{\"type\":\"config_list\",\"config_dir\":\"" << escapeJsonString(cur_dir) << "\",\"files\":[";
+      for (size_t i = 0; i < files.size(); ++i) {
+        if (i > 0) ss << ",";
+        ss << "{\"rel_path\":\"" << escapeJsonString(files[i].rel_path) << "\",\"full_path\":\"" << escapeJsonString(files[i].full_path) << "\"}";
+      }
+      ss << "]}";
+      server_->broadcastJson(ss.str());
+    }
+
+    bool publishConfigData(const std::string& rel_file, std::string& err_msg) {
+      std::string full_path = resolveConfigFilePath(rel_file);
+      if (full_path.empty()) {
+        err_msg = "Config file not found: " + rel_file;
+        return false;
+      }
+
+      std::string raw_text;
+      auto params = parseYamlParameters(full_path, raw_text);
+
+      std::ostringstream ss;
+      ss << "{\"type\":\"config_data\",\"file\":\"" << escapeJsonString(rel_file) << "\",\"full_path\":\"" << escapeJsonString(full_path)
+         << "\",\"params\":[";
+      for (size_t i = 0; i < params.size(); ++i) {
+        if (i > 0) ss << ",";
+        const auto& p = params[i];
+        ss << "{\"key\":\"" << escapeJsonString(p.full_key) << "\",\"display_key\":\"" << escapeJsonString(p.display_key) << "\",\"value\":\""
+           << escapeJsonString(p.value) << "\",\"raw_value\":\"" << escapeJsonString(p.raw_value) << "\",\"value_type\":\""
+           << escapeJsonString(p.value_type) << "\",\"comment\":\"" << escapeJsonString(p.comment) << "\",\"line\":" << (p.line_index + 1) << "}";
+      }
+      ss << "],\"raw\":\"" << escapeJsonString(raw_text) << "\"}";
+      server_->broadcastJson(ss.str());
+      return true;
     }
 
     void registerSystemActions() {
@@ -548,6 +656,100 @@ namespace simple_slam {
                               [this](const std::string& /*raw_json*/, WebViewerServer::ActionResponder respond) {
                                 publishSystemState();
                                 respond(true, "Topic list refreshed.");
+                              });
+
+      // 6.5 YAML パラメータファイル一覧取得 / ディレクトリ変更
+      server_->registerAction({"config_list", "List Configs", "default", "system"},
+                              [this](const std::string& raw_json, WebViewerServer::ActionResponder respond) {
+                                if (raw_json.find("\"config_dir\"") != std::string::npos) {
+                                  std::string new_dir = extractJsonStringField(raw_json, "config_dir");
+                                  std::lock_guard<std::mutex> lock(sys_mtx_);
+                                  custom_config_dir_ = new_dir;
+                                }
+                                publishConfigList();
+                                auto files = scanConfigFiles(getConfigSearchDirs());
+                                respond(true, "Found " + std::to_string(files.size()) + " YAML file(s).");
+                              });
+
+      // 6.6 YAML パラメータ読み込み
+      server_->registerAction({"config_read", "Read Config", "default", "system"},
+                              [this](const std::string& raw_json, WebViewerServer::ActionResponder respond) {
+                                std::string file = extractJsonStringField(raw_json, "file");
+                                std::string err;
+                                if (publishConfigData(file, err)) {
+                                  respond(true, "Loaded " + file);
+                                } else {
+                                  respond(false, err);
+                                }
+                              });
+
+      // 6.7 YAML パラメータ一括保存 (コメント・書式保持)
+      server_->registerAction({"config_save_params", "Save Config Params", "primary", "system"},
+                              [this](const std::string& raw_json, WebViewerServer::ActionResponder respond) {
+                                std::string file = extractJsonStringField(raw_json, "file");
+                                auto keys        = extractJsonStringArrayField(raw_json, "keys");
+                                auto values      = extractJsonStringArrayField(raw_json, "values");
+
+                                std::string full_path = resolveConfigFilePath(file);
+                                if (full_path.empty()) {
+                                  respond(false, "Config file not found: " + file);
+                                  return;
+                                }
+                                if (keys.empty() || keys.size() != values.size()) {
+                                  respond(false, "No parameter updates specified.");
+                                  return;
+                                }
+
+                                std::vector<std::pair<std::string, std::string>> updates;
+                                updates.reserve(keys.size());
+                                for (size_t i = 0; i < keys.size(); ++i) {
+                                  updates.emplace_back(keys[i], values[i]);
+                                }
+
+                                size_t updated_cnt = 0;
+                                std::string err;
+                                if (!updateYamlParametersInPlace(full_path, updates, updated_cnt, err)) {
+                                  respond(false, err);
+                                  return;
+                                }
+
+                                RCLCPP_INFO(this->get_logger(), "Updated %zu parameter(s) in %s", updated_cnt, full_path.c_str());
+                                publishConfigData(file, err);
+                                std::string msg = "Saved " + std::to_string(updated_cnt) + " change(s) to " + file;
+                                if (slam_proc_.isRunning()) {
+                                  msg += " (Restart SLAM to apply)";
+                                }
+                                respond(true, msg);
+                              });
+
+      // 6.8 YAML 生テキスト保存
+      server_->registerAction({"config_save_raw", "Save Raw YAML", "primary", "system"},
+                              [this](const std::string& raw_json, WebViewerServer::ActionResponder respond) {
+                                std::string file      = extractJsonStringField(raw_json, "file");
+                                std::string raw_text  = extractJsonStringField(raw_json, "raw");
+                                std::string full_path = resolveConfigFilePath(file);
+                                if (full_path.empty()) {
+                                  respond(false, "Config file not found: " + file);
+                                  return;
+                                }
+
+                                std::ofstream ofs(full_path, std::ios::trunc);
+                                if (!ofs) {
+                                  respond(false, "Failed to write file: " + full_path);
+                                  return;
+                                }
+                                ofs << raw_text;
+                                if (!raw_text.empty() && raw_text.back() != '\n') ofs << "\n";
+                                ofs.close();
+
+                                RCLCPP_INFO(this->get_logger(), "Saved raw YAML: %s", full_path.c_str());
+                                std::string err;
+                                publishConfigData(file, err);
+                                std::string msg = "Saved " + file;
+                                if (slam_proc_.isRunning()) {
+                                  msg += " (Restart SLAM to apply)";
+                                }
+                                respond(true, msg);
                               });
 
       // 7. PC シャットダウン (確認フラグ必須)

@@ -320,26 +320,68 @@
         <div class="log-list" id="log-list-full"></div>
       </section>
 
-      <!-- Rosbag Management Tab -->
-      <section class="view-pane" id="pane-bags">
-        <div class="bagmgr-toolbar">
-          <div class="bagmgr-dir-row">
-            <label for="bagmgr-dir-input">Dir</label>
-            <input type="text" id="bagmgr-dir-input" value="~/rosbag" placeholder="~/rosbag" />
-            <button class="mini-btn" id="btn-bagmgr-refresh" title="Reload rosbag directory">&#x21bb; Reload</button>
-          </div>
-          <div class="bagmgr-actions-row">
-            <input type="text" id="bagmgr-search" class="log-search" placeholder="Filter rosbag name..." />
-            <div class="bagmgr-btn-group">
-              <button class="mini-btn" id="btn-bagmgr-select-all">Select All</button>
-              <button class="mini-btn" id="btn-bagmgr-clear-sel">Clear</button>
-              <button class="mini-btn danger" id="btn-bagmgr-delete-selected" disabled>Delete Selected (0)</button>
-            </div>
-          </div>
-          <div class="bagmgr-summary" id="bagmgr-summary">Loading...</div>
+      <!-- Unified Management Tab (Rosbags + YAML Parameters) -->
+      <section class="view-pane" id="pane-manage">
+        <div class="manage-subtabs" role="tablist">
+          <button class="manage-subtab active" id="subtab-bags" data-subtab="bags">Rosbags 管理</button>
+          <button class="manage-subtab" id="subtab-params" data-subtab="params">Parameters (YAML)</button>
         </div>
-        <div class="bagmgr-list" id="bagmgr-list">
-          <div class="topic-empty">Rosbags タブを開くとディレクトリを読み込みます...</div>
+
+        <!-- Sub-panel 1: Rosbags Management -->
+        <div class="manage-subpane active" id="manage-panel-bags">
+          <div class="bagmgr-toolbar">
+            <div class="bagmgr-dir-row">
+              <label for="bagmgr-dir-input">Dir</label>
+              <input type="text" id="bagmgr-dir-input" value="~/rosbag" placeholder="~/rosbag" />
+              <button class="mini-btn" id="btn-bagmgr-refresh" title="Reload rosbag directory">&#x21bb; Reload</button>
+            </div>
+            <div class="bagmgr-actions-row">
+              <input type="text" id="bagmgr-search" class="log-search" placeholder="Filter rosbag name..." />
+              <div class="bagmgr-btn-group">
+                <button class="mini-btn" id="btn-bagmgr-select-all">Select All</button>
+                <button class="mini-btn" id="btn-bagmgr-clear-sel">Clear</button>
+                <button class="mini-btn danger" id="btn-bagmgr-delete-selected" disabled>Delete Selected (0)</button>
+              </div>
+            </div>
+            <div class="bagmgr-summary" id="bagmgr-summary">Loading...</div>
+          </div>
+          <div class="bagmgr-list" id="bagmgr-list">
+            <div class="topic-empty">Manage タブを開くとディレクトリを読み込みます...</div>
+          </div>
+        </div>
+
+        <!-- Sub-panel 2: YAML Parameter Editor -->
+        <div class="manage-subpane" id="manage-panel-params">
+          <div class="bagmgr-toolbar">
+            <div class="bagmgr-dir-row">
+              <label for="cfg-file-select">YAML</label>
+              <select id="cfg-file-select" class="cfg-select"></select>
+              <button class="mini-btn" id="btn-cfg-reload" title="Reload YAML file">&#x21bb; Reload</button>
+            </div>
+            <div class="bagmgr-dir-row">
+              <label for="cfg-dir-input">Dir</label>
+              <input type="text" id="cfg-dir-input" value="" placeholder="auto (simple_slam/config)" />
+              <button class="mini-btn" id="btn-cfg-apply-dir" title="Apply config directory">Apply</button>
+            </div>
+            <div class="bagmgr-actions-row">
+              <input type="text" id="cfg-search" class="log-search" placeholder="Filter parameter key / comment..." />
+              <div class="bagmgr-btn-group">
+                <button class="mini-btn active" id="btn-cfg-mode-form">Form</button>
+                <button class="mini-btn" id="btn-cfg-mode-raw">Raw YAML</button>
+                <button class="mini-btn" id="btn-cfg-discard" disabled>Revert All</button>
+                <button class="mini-btn primary" id="btn-cfg-save" disabled>Save Changes</button>
+              </div>
+            </div>
+            <div class="bagmgr-summary" id="cfg-summary">Select a YAML file to inspect and edit parameters.</div>
+          </div>
+
+          <div class="cfg-form-list" id="cfg-form-list">
+            <div class="topic-empty">Parameters タブを開くと YAML ファイルを読み込みます...</div>
+          </div>
+
+          <div class="cfg-raw-wrap hidden" id="cfg-raw-wrap">
+            <textarea id="cfg-raw-editor" class="cfg-raw-editor" spellcheck="false"></textarea>
+          </div>
         </div>
       </section>
 

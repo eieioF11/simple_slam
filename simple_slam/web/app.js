@@ -8,12 +8,12 @@
   //     サーバー連携ボタンも自動で上部バーに表示されます)
   // =========================================================================
   const VIEW_TABS = [
-    { id: "global", label: "3D Map",   pane: "pane-3d",   layout: "global" },
-    { id: "local",  label: "Local 3D", pane: "pane-3d",   layout: "local"  },
-    { id: "split",  label: "Split 3D", pane: "pane-3d",   layout: "split"  },
-    { id: "grid",   label: "2D Grid",  pane: "pane-grid", layout: null     },
-    { id: "logs",   label: "Logs",     pane: "pane-logs", layout: null     },
-    { id: "bags",   label: "Rosbags",  pane: "pane-bags", layout: null     },
+    { id: "global", label: "3D Map",   pane: "pane-3d",     layout: "global" },
+    { id: "local",  label: "Local 3D", pane: "pane-3d",     layout: "local"  },
+    { id: "split",  label: "Split 3D", pane: "pane-3d",     layout: "split"  },
+    { id: "grid",   label: "2D Grid",  pane: "pane-grid",   layout: null     },
+    { id: "logs",   label: "Logs",     pane: "pane-logs",   layout: null     },
+    { id: "manage", label: "Manage",   pane: "pane-manage", layout: null     },
   ];
 
   // クライアント側の上部タブ型ボタン定義（独自ボタンを追加しやすい構造）
@@ -144,6 +144,20 @@
         selected: new Set(),
         search: "",
         pendingDeleteNames: [],
+      },
+      manageSubtab: "bags", // "bags" | "params"
+      cfgMgr: {
+        dirInitialized: false,
+        files: [],
+        activeFile: "",
+        fullPath: "",
+        params: [],
+        draftValues: new Map(), // key -> string
+        rawOriginal: "",
+        rawDraft: "",
+        mode: "form", // "form" | "raw"
+        search: "",
+        showListToast: false,
       },
     },
   };
@@ -1042,10 +1056,10 @@
       document.getElementById("log-drawer").classList.remove("open");
       refreshClientButtons();
       renderLogsFull();
-    } else if (tab.id === "bags") {
+    } else if (tab.id === "manage") {
       document.getElementById("log-drawer").classList.remove("open");
       refreshClientButtons();
-      requestRosbagList();
+      activateManageSubtab(state.system.manageSubtab);
     }
     resizeAllCanvases();
   }
@@ -1413,6 +1427,12 @@
       case "rosbag_list":
         handleRosbagList(msg);
         break;
+      case "config_list":
+        handleConfigList(msg);
+        break;
+      case "config_data":
+        handleConfigData(msg);
+        break;
       case "viewer_reset":
         clearViewerDisplay();
         break;
@@ -1458,11 +1478,17 @@
         } else if (msg.id === "rosbag_delete") {
           document.getElementById("btn-delbag-confirm").disabled = false;
           closeDeleteBagsModal();
+        } else if (msg.id === "config_save_params" || msg.id === "config_save_raw") {
+          updateCfgSaveButtons();
         }
         // Refresh actions don't need noisy toasts unless explicitly triggered or failed
-        if ((msg.id === "refresh_topics" || msg.id === "rosbag_list") && msg.success) {
+        if ((msg.id === "refresh_topics" || msg.id === "rosbag_list" || msg.id === "config_read") && msg.success) {
           break;
         }
+        if (msg.id === "config_list" && msg.success && !state.system.cfgMgr.showListToast) {
+          break;
+        }
+        if (msg.id === "config_list") state.system.cfgMgr.showListToast = false;
         if (msg.id === "refresh_launch_files" && msg.success && !state.system.showLaunchToast) {
           break;
         }
@@ -2309,6 +2335,343 @@
       names,
       confirm: true,
     });
+  });
+
+  // =========================================================================
+  // 8.7 Manage Sub-tabs & YAML Parameter Editor
+  // =========================================================================
+  function activateManageSubtab(subtab) {
+    state.system.manageSubtab = subtab;
+    document.querySelectorAll(".manage-subtab").forEach((el) => {
+      el.classList.toggle("active", el.dataset.subtab === subtab);
+    });
+    document.getElementById("manage-panel-bags").classList.toggle("active", subtab === "bags");
+    document.getElementById("manage-panel-params").classList.toggle("active", subtab === "params");
+
+    if (subtab === "bags") {
+      requestRosbagList();
+    } else if (subtab === "params") {
+      requestConfigList(false);
+    }
+  }
+
+  document.querySelectorAll(".manage-subtab").forEach((btn) => {
+    btn.addEventListener("click", () => activateManageSubtab(btn.dataset.subtab));
+  });
+
+  function requestConfigList(showToastOnDone, forceSendDir = false) {
+    const cfg = state.system.cfgMgr;
+    const dirInput = document.getElementById("cfg-dir-input");
+    if (!cfg.dirInitialized) {
+      const savedDir = localStorage.getItem("simple_slam_config_dir") || "";
+      if (savedDir) dirInput.value = savedDir;
+      cfg.dirInitialized = true;
+    }
+    const dir = (dirInput.value || "").trim();
+    cfg.showListToast = Boolean(showToastOnDone);
+    if (dir || forceSendDir) {
+      sendServerAction("config_list", { config_dir: dir });
+    } else {
+      sendServerAction("config_list", {});
+    }
+  }
+
+  function requestConfigRead(relFile) {
+    if (!relFile) return;
+    state.system.cfgMgr.activeFile = relFile;
+    localStorage.setItem("simple_slam_config_file", relFile);
+    sendServerAction("config_read", { file: relFile });
+  }
+
+  function handleConfigList(msg) {
+    const cfg = state.system.cfgMgr;
+    const dirInput = document.getElementById("cfg-dir-input");
+    if (!dirInput.value && msg.config_dir && !localStorage.getItem("simple_slam_config_dir")) {
+      dirInput.value = msg.config_dir;
+    }
+
+    cfg.files = Array.isArray(msg.files) ? msg.files : [];
+    const sel = document.getElementById("cfg-file-select");
+    const prev = cfg.activeFile || sel.value || localStorage.getItem("simple_slam_config_file") || "";
+    sel.innerHTML = "";
+
+    if (cfg.files.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "(No YAML files found)";
+      sel.appendChild(opt);
+      document.getElementById("cfg-summary").textContent = "No YAML files found in config directory.";
+      document.getElementById("cfg-form-list").innerHTML = `<div class="topic-empty">YAML ファイルが見つかりません。</div>`;
+      return;
+    }
+
+    let matched = false;
+    for (const f of cfg.files) {
+      const opt = document.createElement("option");
+      opt.value = f.rel_path;
+      opt.textContent = f.rel_path;
+      if (f.rel_path === prev) matched = true;
+      sel.appendChild(opt);
+    }
+    if (matched) {
+      sel.value = prev;
+    } else {
+      const preferred = cfg.files.find((f) => f.rel_path === "3D/lio_odometry_param.yaml") || cfg.files[0];
+      sel.value = preferred.rel_path;
+    }
+    requestConfigRead(sel.value);
+  }
+
+  function handleConfigData(msg) {
+    const cfg = state.system.cfgMgr;
+    cfg.activeFile = msg.file || cfg.activeFile;
+    cfg.fullPath = msg.full_path || "";
+    cfg.params = Array.isArray(msg.params) ? msg.params : [];
+    cfg.draftValues.clear();
+    cfg.rawOriginal = typeof msg.raw === "string" ? msg.raw : "";
+    cfg.rawDraft = cfg.rawOriginal;
+
+    document.getElementById("cfg-raw-editor").value = cfg.rawOriginal;
+    renderCfgParams();
+    updateCfgSaveButtons();
+  }
+
+  function getModifiedParams() {
+    const cfg = state.system.cfgMgr;
+    const changes = [];
+    for (const p of cfg.params) {
+      if (cfg.draftValues.has(p.key)) {
+        const draft = cfg.draftValues.get(p.key);
+        if (draft !== p.value) {
+          changes.push({ key: p.key, value: draft, orig: p.value });
+        }
+      }
+    }
+    return changes;
+  }
+
+  function updateCfgSaveButtons() {
+    const cfg = state.system.cfgMgr;
+    const saveBtn = document.getElementById("btn-cfg-save");
+    const discBtn = document.getElementById("btn-cfg-discard");
+    const summaryEl = document.getElementById("cfg-summary");
+    const slamNote = state.system.slam.running ? "  |  ※反映には SLAM 再起動が必要" : "";
+
+    if (cfg.mode === "raw") {
+      const dirty = cfg.rawDraft !== cfg.rawOriginal;
+      saveBtn.disabled = !dirty || !cfg.activeFile;
+      discBtn.disabled = !dirty;
+      saveBtn.textContent = dirty ? "Save Raw YAML *" : "Save Raw YAML";
+      summaryEl.textContent = `${cfg.fullPath || cfg.activeFile}  |  Raw YAML mode${dirty ? " (unsaved)" : ""}${slamNote}`;
+    } else {
+      const changes = getModifiedParams();
+      saveBtn.disabled = changes.length === 0 || !cfg.activeFile;
+      discBtn.disabled = changes.length === 0;
+      saveBtn.textContent = changes.length > 0 ? `Save Changes (${changes.length})` : "Save Changes";
+      summaryEl.textContent =
+        `${cfg.fullPath || cfg.activeFile}  |  ${cfg.params.length} params` +
+        (changes.length > 0 ? `  |  ${changes.length} modified` : "") +
+        slamNote;
+    }
+  }
+
+  function setCfgMode(mode) {
+    const cfg = state.system.cfgMgr;
+    cfg.mode = mode;
+    document.getElementById("btn-cfg-mode-form").classList.toggle("active", mode === "form");
+    document.getElementById("btn-cfg-mode-raw").classList.toggle("active", mode === "raw");
+    document.getElementById("cfg-form-list").classList.toggle("hidden", mode !== "form");
+    document.getElementById("cfg-raw-wrap").classList.toggle("hidden", mode !== "raw");
+    updateCfgSaveButtons();
+  }
+
+  function renderCfgParams() {
+    const cfg = state.system.cfgMgr;
+    const listEl = document.getElementById("cfg-form-list");
+    const q = cfg.search;
+    listEl.innerHTML = "";
+
+    const frag = document.createDocumentFragment();
+    let visible = 0;
+
+    for (const p of cfg.params) {
+      if (q) {
+        const hay = `${p.display_key} ${p.key} ${p.comment} ${p.value}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      visible++;
+
+      const curDraft = cfg.draftValues.has(p.key) ? cfg.draftValues.get(p.key) : p.value;
+      const isMod = curDraft !== p.value;
+
+      const card = document.createElement("div");
+      card.className = "param-card" + (isMod ? " modified" : "");
+
+      const info = document.createElement("div");
+      info.className = "param-info";
+
+      const keyRow = document.createElement("div");
+      keyRow.className = "param-key-row";
+      const keySpan = document.createElement("span");
+      keySpan.className = "param-key";
+      keySpan.textContent = p.display_key;
+      const typeBadge = document.createElement("span");
+      typeBadge.className = "param-type-badge";
+      typeBadge.textContent = `${p.value_type} · L${p.line}`;
+      keyRow.appendChild(keySpan);
+      keyRow.appendChild(typeBadge);
+      info.appendChild(keyRow);
+
+      const curSpan = document.createElement("div");
+      curSpan.className = "param-current";
+      curSpan.textContent = isMod ? `現在値: ${p.raw_value}  →  変更後: ${curDraft}` : `現在値: ${p.raw_value}`;
+      info.appendChild(curSpan);
+
+      if (p.comment) {
+        const cmt = document.createElement("div");
+        cmt.className = "param-comment";
+        cmt.textContent = p.comment;
+        info.appendChild(cmt);
+      }
+
+      const ctrl = document.createElement("div");
+      ctrl.className = "param-control";
+
+      const revertBtn = document.createElement("button");
+      revertBtn.className = "mini-btn";
+      revertBtn.textContent = "↩";
+      revertBtn.title = "Revert to current saved value";
+      revertBtn.disabled = !isMod;
+
+      const applyDraft = (newVal) => {
+        if (newVal === p.value) {
+          cfg.draftValues.delete(p.key);
+        } else {
+          cfg.draftValues.set(p.key, newVal);
+        }
+        const modNow = newVal !== p.value;
+        card.classList.toggle("modified", modNow);
+        curSpan.textContent = modNow ? `現在値: ${p.raw_value}  →  変更後: ${newVal}` : `現在値: ${p.raw_value}`;
+        revertBtn.disabled = !modNow;
+        updateCfgSaveButtons();
+      };
+
+      if (p.value_type === "bool") {
+        const lbl = document.createElement("label");
+        lbl.className = "param-bool-wrap";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = curDraft.toLowerCase() === "true";
+        const txt = document.createElement("span");
+        txt.textContent = cb.checked ? "true" : "false";
+        cb.addEventListener("change", () => {
+          const v = cb.checked ? "true" : "false";
+          txt.textContent = v;
+          applyDraft(v);
+        });
+        revertBtn.addEventListener("click", () => {
+          cb.checked = p.value.toLowerCase() === "true";
+          txt.textContent = cb.checked ? "true" : "false";
+          applyDraft(p.value);
+        });
+        lbl.appendChild(cb);
+        lbl.appendChild(txt);
+        ctrl.appendChild(lbl);
+      } else {
+        const inp = document.createElement("input");
+        inp.className = "param-input";
+        inp.type = (p.value_type === "int" || p.value_type === "float") ? "text" : "text";
+        if (p.value_type === "int" || p.value_type === "float") {
+          inp.inputMode = "decimal";
+        }
+        inp.value = curDraft;
+        inp.addEventListener("input", () => applyDraft(inp.value));
+        revertBtn.addEventListener("click", () => {
+          inp.value = p.value;
+          applyDraft(p.value);
+        });
+        ctrl.appendChild(inp);
+      }
+
+      ctrl.appendChild(revertBtn);
+      card.appendChild(info);
+      card.appendChild(ctrl);
+      frag.appendChild(card);
+    }
+
+    if (visible === 0) {
+      const empty = document.createElement("div");
+      empty.className = "topic-empty";
+      empty.textContent = cfg.params.length === 0 ? "編集可能なパラメータが見つかりません。" : "条件に一致するパラメータがありません。";
+      listEl.appendChild(empty);
+    } else {
+      listEl.appendChild(frag);
+    }
+    updateCfgSaveButtons();
+  }
+
+  document.getElementById("cfg-file-select").addEventListener("change", (e) => {
+    requestConfigRead(e.target.value);
+  });
+
+  document.getElementById("btn-cfg-reload").addEventListener("click", () => {
+    const file = document.getElementById("cfg-file-select").value;
+    if (file) requestConfigRead(file);
+    else requestConfigList(true);
+  });
+
+  function applyConfigDir() {
+    const dir = (document.getElementById("cfg-dir-input").value || "").trim();
+    if (dir) localStorage.setItem("simple_slam_config_dir", dir);
+    else localStorage.removeItem("simple_slam_config_dir");
+    requestConfigList(true, true);
+  }
+  document.getElementById("btn-cfg-apply-dir").addEventListener("click", applyConfigDir);
+  document.getElementById("cfg-dir-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") applyConfigDir();
+  });
+
+  document.getElementById("cfg-search").addEventListener("input", (e) => {
+    state.system.cfgMgr.search = e.target.value.toLowerCase();
+    renderCfgParams();
+  });
+
+  document.getElementById("btn-cfg-mode-form").addEventListener("click", () => setCfgMode("form"));
+  document.getElementById("btn-cfg-mode-raw").addEventListener("click", () => setCfgMode("raw"));
+
+  document.getElementById("cfg-raw-editor").addEventListener("input", (e) => {
+    state.system.cfgMgr.rawDraft = e.target.value;
+    updateCfgSaveButtons();
+  });
+
+  document.getElementById("btn-cfg-discard").addEventListener("click", () => {
+    const cfg = state.system.cfgMgr;
+    if (cfg.mode === "raw") {
+      cfg.rawDraft = cfg.rawOriginal;
+      document.getElementById("cfg-raw-editor").value = cfg.rawOriginal;
+      updateCfgSaveButtons();
+    } else {
+      cfg.draftValues.clear();
+      renderCfgParams();
+    }
+  });
+
+  document.getElementById("btn-cfg-save").addEventListener("click", () => {
+    const cfg = state.system.cfgMgr;
+    if (!cfg.activeFile) return;
+
+    document.getElementById("btn-cfg-save").disabled = true;
+    if (cfg.mode === "raw") {
+      sendServerAction("config_save_raw", { file: cfg.activeFile, raw: cfg.rawDraft });
+    } else {
+      const changes = getModifiedParams();
+      if (changes.length === 0) return;
+      sendServerAction("config_save_params", {
+        file: cfg.activeFile,
+        keys: changes.map((c) => c.key),
+        values: changes.map((c) => c.value),
+      });
+    }
   });
 
   let lastFpsVal = 0;

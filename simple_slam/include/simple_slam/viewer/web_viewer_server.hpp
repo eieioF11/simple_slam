@@ -151,7 +151,12 @@ namespace simple_slam {
       while (i < json.size() && json[i] != '\"') {
         if (json[i] == '\\' && i + 1 < json.size()) {
           ++i;
-          item.push_back(json[i]);
+          switch (json[i]) {
+            case 'n': item.push_back('\n'); break;
+            case 'r': item.push_back('\r'); break;
+            case 't': item.push_back('\t'); break;
+            default: item.push_back(json[i]); break;
+          }
         } else {
           item.push_back(json[i]);
         }

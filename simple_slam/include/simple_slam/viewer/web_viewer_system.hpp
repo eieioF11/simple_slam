@@ -5,6 +5,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <fcntl.h>
 #include <filesystem>
@@ -30,13 +31,33 @@ namespace simple_slam {
 
   inline std::string expandHomePath(const std::string& path) {
     if (path.empty()) return path;
-    if (path == "~" || (path.size() >= 2 && path[0] == '~' && path[1] == '/')) {
+    std::string result = path;
+
+    // Expand leading ~
+    if (result == "~" || (result.size() >= 2 && result[0] == '~' && result[1] == '/')) {
       const char* home = std::getenv("HOME");
       if (home != nullptr && home[0] != '\0') {
-        return std::string(home) + path.substr(1);
+        result = std::string(home) + result.substr(1);
       }
     }
-    return path;
+
+    // Expand common environment variables ($ROS_WORKSPACE, $ROS_WS, $HOME)
+    auto expand_var = [&](const std::string& token, const char* env_name) {
+      const char* val = std::getenv(env_name);
+      if (!val || val[0] == '\0') return;
+      size_t pos = 0;
+      while ((pos = result.find(token, pos)) != std::string::npos) {
+        result.replace(pos, token.size(), val);
+        pos += std::strlen(val);
+      }
+    };
+    expand_var("${ROS_WORKSPACE}", "ROS_WORKSPACE");
+    expand_var("$ROS_WORKSPACE", "ROS_WORKSPACE");
+    expand_var("${ROS_WS}", "ROS_WS");
+    expand_var("$ROS_WS", "ROS_WS");
+    expand_var("${HOME}", "HOME");
+    expand_var("$HOME", "HOME");
+    return result;
   }
 
   inline std::string makeTimestampString() {
@@ -743,6 +764,365 @@ namespace simple_slam {
     if (ec) {
       err_msg = "Failed to delete '" + bag_name + "': " + ec.message();
       return false;
+    }
+    return true;
+  }
+
+  // =========================================================================
+  // YAML Parameter Config Scanner, Parser & Comment-Preserving In-Place Updater
+  // =========================================================================
+  struct config_file_info_t {
+    std::string rel_path;
+    std::string full_path;
+  };
+
+  struct yaml_param_item_t {
+    size_t line_index = 0;
+    std::string full_key;
+    std::string display_key;
+    std::string value;      // unquoted value for editing
+    std::string raw_value;  // original token as written in YAML
+    std::string value_type; // "bool" | "int" | "float" | "array" | "string"
+    bool was_quoted = false;
+    char quote_char = '"';
+    std::string comment;
+  };
+
+  inline bool isYamlFilename(const std::string& name) {
+    std::string lower = name;
+    for (char& c : lower) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    auto ends_with = [&](const std::string& suffix) {
+      return lower.size() > suffix.size() && lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+    return ends_with(".yaml") || ends_with(".yml");
+  }
+
+  inline std::string trimCopy(const std::string& s) {
+    size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+    size_t e = s.size();
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+    return s.substr(b, e - b);
+  }
+
+  inline std::vector<config_file_info_t> scanConfigFiles(const std::vector<std::string>& search_dirs) {
+    namespace fs         = std::filesystem;
+    const auto iter_opts = fs::directory_options::skip_permission_denied | fs::directory_options::follow_directory_symlink;
+    constexpr int kMaxScanDepth = 6;
+    std::vector<fs::path> dirs_to_scan;
+
+    auto push_unique_dir = [&](const fs::path& dir_path) {
+      std::error_code ec;
+      if (dir_path.empty() || dir_path == dir_path.root_path()) return;
+      if (!fs::exists(dir_path, ec) || !fs::is_directory(dir_path, ec)) return;
+      fs::path norm = dir_path.lexically_normal();
+      if (norm.string().size() > 1 && norm.string().back() == '/') {
+        norm = norm.parent_path();
+      }
+      for (const auto& existing : dirs_to_scan) {
+        if (existing == norm) return;
+      }
+      dirs_to_scan.push_back(norm);
+    };
+
+    for (const auto& d : search_dirs) {
+      if (d.empty()) continue;
+      fs::path p(expandHomePath(d));
+      p = p.lexically_normal();
+      if (p.string().size() > 1 && p.string().back() == '/') {
+        p = p.parent_path();
+      }
+      std::error_code ec;
+      if (!fs::exists(p, ec) || !fs::is_directory(p, ec)) continue;
+
+      // If p itself is a symlink (e.g., symlink-install), resolve to the real source directory first
+      fs::path canon_p = fs::canonical(p, ec);
+      if (!ec && canon_p != p) {
+        push_unique_dir(canon_p);
+      }
+
+      // Discover symlink-install source config directory from child symlinks so edits persist in src/
+      std::error_code it_ec;
+      for (fs::recursive_directory_iterator it(p, iter_opts, it_ec), end; !it_ec && it != end; it.increment(it_ec)) {
+        if (it.depth() >= 4) {
+          it.disable_recursion_pending();
+        }
+        std::error_code sym_ec;
+        if (fs::is_symlink(it->symlink_status(sym_ec))) {
+          fs::path target = fs::read_symlink(it->path(), sym_ec);
+          if (!sym_ec) {
+            if (target.is_relative()) {
+              target = (it->path().parent_path() / target).lexically_normal();
+            }
+            // Use lexically_relative (NOT fs::relative, which dereferences symlinks and can climb to '/')
+            fs::path rel = it->path().lexically_relative(p);
+            if (!rel.empty() && rel.begin()->string() != ".." && rel.begin()->string() != ".") {
+              fs::path src_cfg = target;
+              size_t depth     = 0;
+              for (auto rit = rel.begin(); rit != rel.end(); ++rit) ++depth;
+              for (size_t i = 0; i < depth; ++i) {
+                src_cfg = src_cfg.parent_path();
+              }
+              if (!src_cfg.empty() && src_cfg != src_cfg.root_path() && fs::exists(src_cfg, sym_ec) && fs::is_directory(src_cfg, sym_ec)) {
+                push_unique_dir(src_cfg);
+                break;
+              }
+            }
+          }
+        }
+      }
+      push_unique_dir(p);
+    }
+
+    std::vector<config_file_info_t> results;
+    std::set<std::string> seen_rel;
+    std::set<std::string> visited_roots;
+
+    for (const auto& root : dirs_to_scan) {
+      std::error_code ec;
+      if (!fs::exists(root, ec) || !fs::is_directory(root, ec)) continue;
+      std::string root_key = fs::weakly_canonical(root, ec).string();
+      if (!root_key.empty() && !visited_roots.insert(root_key).second) continue;
+
+      std::error_code it_ec;
+      for (fs::recursive_directory_iterator it(root, iter_opts, it_ec), end; !it_ec && it != end; it.increment(it_ec)) {
+        if (it.depth() >= kMaxScanDepth) {
+          it.disable_recursion_pending();
+        }
+        std::error_code item_ec;
+        if (!it->is_regular_file(item_ec)) continue;
+        std::string fname = it->path().filename().string();
+        if (!isYamlFilename(fname)) continue;
+        // Use lexically_relative so symlinked files keep their logical path under root
+        fs::path rel_p = it->path().lexically_relative(root);
+        if (rel_p.empty() || rel_p.begin()->string() == "..") continue;
+        std::string rel_str = rel_p.generic_string();
+        if (seen_rel.insert(rel_str).second) {
+          results.push_back({rel_str, fs::weakly_canonical(it->path(), item_ec).string()});
+        }
+      }
+    }
+
+    std::sort(results.begin(), results.end(), [](const config_file_info_t& a, const config_file_info_t& b) { return a.rel_path < b.rel_path; });
+    return results;
+  }
+
+  inline std::string inferYamlValueType(const std::string& raw, bool was_quoted) {
+    if (was_quoted) return "string";
+    if (raw == "true" || raw == "false" || raw == "True" || raw == "False") return "bool";
+    if (raw.size() >= 2 && raw.front() == '[' && raw.back() == ']') return "array";
+
+    char* end_int = nullptr;
+    std::strtoll(raw.c_str(), &end_int, 10);
+    if (end_int != raw.c_str() && *end_int == '\0') return "int";
+
+    char* end_dbl = nullptr;
+    std::strtod(raw.c_str(), &end_dbl);
+    if (end_dbl != raw.c_str() && *end_dbl == '\0') return "float";
+
+    return "string";
+  }
+
+  inline void splitYamlValueAndComment(const std::string& rhs, std::string& out_val, std::string& out_comment) {
+    out_val.clear();
+    out_comment.clear();
+    bool in_single = false;
+    bool in_double = false;
+    int bracket    = 0;
+
+    size_t comment_pos = std::string::npos;
+    for (size_t i = 0; i < rhs.size(); ++i) {
+      char c = rhs[i];
+      if (c == '\'' && !in_double) {
+        in_single = !in_single;
+      } else if (c == '"' && !in_single) {
+        if (i == 0 || rhs[i - 1] != '\\') in_double = !in_double;
+      } else if (!in_single && !in_double) {
+        if (c == '[')
+          ++bracket;
+        else if (c == ']' && bracket > 0)
+          --bracket;
+        else if (c == '#' && bracket == 0 && (i == 0 || rhs[i - 1] == ' ' || rhs[i - 1] == '\t')) {
+          comment_pos = i;
+          break;
+        }
+      }
+    }
+
+    if (comment_pos != std::string::npos) {
+      out_val     = trimCopy(rhs.substr(0, comment_pos));
+      out_comment = trimCopy(rhs.substr(comment_pos + 1));
+    } else {
+      out_val = trimCopy(rhs);
+    }
+  }
+
+  inline std::vector<yaml_param_item_t> parseYamlParameters(const std::string& file_path, std::string& raw_content_out) {
+    std::vector<yaml_param_item_t> items;
+    raw_content_out.clear();
+
+    std::ifstream ifs(file_path);
+    if (!ifs) return items;
+
+    std::ostringstream raw_ss;
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(ifs, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      lines.push_back(line);
+      raw_ss << line << "\n";
+    }
+    raw_content_out = raw_ss.str();
+
+    std::vector<std::pair<int, std::string>> stack;
+    for (size_t idx = 0; idx < lines.size(); ++idx) {
+      const std::string& ln = lines[idx];
+      size_t first_non_ws   = ln.find_first_not_of(" \t");
+      if (first_non_ws == std::string::npos) continue;
+      if (ln[first_non_ws] == '#' || ln[first_non_ws] == '-') continue;
+
+      int indent = static_cast<int>(first_non_ws);
+      while (!stack.empty() && stack.back().first >= indent) {
+        stack.pop_back();
+      }
+
+      // Find ':' outside quotes
+      size_t colon_pos = std::string::npos;
+      bool in_s = false, in_d = false;
+      for (size_t i = first_non_ws; i < ln.size(); ++i) {
+        char c = ln[i];
+        if (c == '\'' && !in_d)
+          in_s = !in_s;
+        else if (c == '"' && !in_s)
+          in_d = !in_d;
+        else if (c == ':' && !in_s && !in_d && (i + 1 == ln.size() || ln[i + 1] == ' ' || ln[i + 1] == '\t')) {
+          colon_pos = i;
+          break;
+        }
+      }
+      if (colon_pos == std::string::npos) continue;
+
+      std::string key = trimCopy(ln.substr(first_non_ws, colon_pos - first_non_ws));
+      if (key.empty()) continue;
+
+      std::string rhs = (colon_pos + 1 < ln.size()) ? ln.substr(colon_pos + 1) : "";
+      std::string val_token, comment;
+      splitYamlValueAndComment(rhs, val_token, comment);
+
+      if (val_token.empty()) {
+        stack.emplace_back(indent, key);
+        continue;
+      }
+
+      std::string full_key;
+      for (const auto& kv : stack) {
+        if (!full_key.empty()) full_key += ".";
+        full_key += kv.second;
+      }
+      if (!full_key.empty()) full_key += ".";
+      full_key += key;
+
+      // Strip leading "<node>.ros__parameters." for compact display
+      std::string display_key = full_key;
+      const std::string rp    = "ros__parameters.";
+      size_t rp_pos           = display_key.find(rp);
+      if (rp_pos != std::string::npos) {
+        display_key = display_key.substr(rp_pos + rp.size());
+      }
+
+      yaml_param_item_t item;
+      item.line_index  = idx;
+      item.full_key    = full_key;
+      item.display_key = display_key;
+      item.raw_value   = val_token;
+      item.comment     = comment;
+
+      if (val_token.size() >= 2 && ((val_token.front() == '"' && val_token.back() == '"') ||
+                                    (val_token.front() == '\'' && val_token.back() == '\''))) {
+        item.was_quoted = true;
+        item.quote_char = val_token.front();
+        item.value      = val_token.substr(1, val_token.size() - 2);
+      } else {
+        item.was_quoted = false;
+        item.value      = val_token;
+      }
+      item.value_type = inferYamlValueType(val_token, item.was_quoted);
+      items.push_back(std::move(item));
+    }
+
+    return items;
+  }
+
+  inline bool updateYamlParametersInPlace(const std::string& file_path,
+                                          const std::vector<std::pair<std::string, std::string>>& updates,
+                                          size_t& updated_count, std::string& err_msg) {
+    updated_count = 0;
+    std::string raw;
+    auto items = parseYamlParameters(file_path, raw);
+    if (raw.empty() && items.empty()) {
+      err_msg = "Failed to read YAML file: " + file_path;
+      return false;
+    }
+
+    std::vector<std::string> lines;
+    {
+      std::istringstream iss(raw);
+      std::string ln;
+      while (std::getline(iss, ln)) {
+        lines.push_back(ln);
+      }
+    }
+
+    for (const auto& upd : updates) {
+      const std::string& target_key = upd.first;
+      const std::string& new_val    = upd.second;
+
+      const yaml_param_item_t* matched = nullptr;
+      for (const auto& it : items) {
+        if (it.full_key == target_key || it.display_key == target_key) {
+          matched = &it;
+          break;
+        }
+      }
+      if (!matched || matched->line_index >= lines.size()) continue;
+
+      const std::string& orig = lines[matched->line_index];
+      size_t first_non_ws     = orig.find_first_not_of(" \t");
+      size_t colon_pos        = orig.find(':', first_non_ws);
+      if (colon_pos == std::string::npos) continue;
+
+      std::string formatted_val = trimCopy(new_val);
+      if (matched->was_quoted) {
+        char q = matched->quote_char;
+        if (!(formatted_val.size() >= 2 && formatted_val.front() == q && formatted_val.back() == q)) {
+          formatted_val = std::string(1, q) + formatted_val + std::string(1, q);
+        }
+      } else if (matched->value_type == "string" &&
+                 (formatted_val.empty() || formatted_val.find(' ') != std::string::npos || formatted_val.find('#') != std::string::npos)) {
+        formatted_val = "\"" + formatted_val + "\"";
+      }
+
+      std::string prefix   = orig.substr(0, colon_pos + 1);
+      std::string new_line = prefix + " " + formatted_val;
+      if (!matched->comment.empty()) {
+        new_line += " # " + matched->comment;
+      }
+
+      if (lines[matched->line_index] != new_line) {
+        lines[matched->line_index] = new_line;
+        updated_count++;
+      }
+    }
+
+    std::ofstream ofs(file_path, std::ios::trunc);
+    if (!ofs) {
+      err_msg = "Failed to write YAML file (permission denied?): " + file_path;
+      return false;
+    }
+    for (size_t i = 0; i < lines.size(); ++i) {
+      ofs << lines[i] << "\n";
     }
     return true;
   }
