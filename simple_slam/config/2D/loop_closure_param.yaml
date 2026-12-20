@@ -1,0 +1,25 @@
+/**:
+  ros__parameters:
+    loop_closure:
+      search_radius: 3.0 # [double] ループ候補を探索する2D半径 [m]
+      skip_recent_frames: 25 # [int] 探索から除外する直近キーフレーム数
+      min_loop_interval: 15 # [int] ループ成立後の最小待機キーフレーム数
+      fitness_score_thresh: 0.15 # [double] ループ採用の最大インライアRMSE [m]
+      min_inlier_ratio: 0.45 # [double] ループ採用の最小インライア率
+      voxel_size: 0.05 # [double] 照合用サブマップの2Dボクセル解像度 [m]
+      target_submap_radius: 4 # [int] ターゲットサブマップに含める前後キーフレーム数
+      source_submap_past: 2 # [int] ソースサブマップに含める直前キーフレーム数
+      inlier_dist: 0.25 # [double] インライア判定距離 [m]
+
+      coarse:
+        enable: true # [bool] 2D相関探索(粗合わせ)を有効化
+        grid_resolution: 0.10 # [double] 粗合わせグリッド解像度 [m]
+        search_xy: 1.5 # [double] XY探索範囲 [+/- m]
+        search_yaw: 0.60 # [double] Yaw探索範囲 [+/- rad]
+        xy_step: 0.15 # [double] XY探索刻み [m]
+        yaw_step: 0.087 # [double] Yaw探索刻み [rad] (~5度)
+        min_score: 0.30 # [double] 粗合わせ通過の最小スコア [0-1]
+
+      icp:
+        max_iterations: 30 # [int] 精密PL-ICPの最大反復回数
+        max_correspondence_distance: 0.60 # [double] 精密PL-ICPの最大対応点距離 [m]

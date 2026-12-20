@@ -1,0 +1,19 @@
+/**:
+  ros__parameters:
+    pose_graph_optimizer:
+      map_frame_id: "map" # [string] グローバルマップ座標系
+      odom_frame_id: "odom" # [string] オドメトリ座標系
+
+      max_iterations: 15 # [int] 2D SE(2) LM最適化の最大反復回数
+      convergence_eps: 0.0001 # [double] 更新量の収束判定閾値
+      lm_damping: 0.0001 # [double] Levenberg-Marquardt減衰係数
+
+      odom_sigma_xy: 0.05 # [double] オドメトリエッジのXY標準偏差 [m]
+      odom_sigma_yaw: 0.03 # [double] オドメトリエッジのYaw標準偏差 [rad]
+      invalid_odom_sigma: 2.0 # [double] フロントエンド不安定時の緩和標準偏差
+
+      loop_sigma_xy: 0.03 # [double] ループエッジのXY標準偏差 [m]
+      loop_sigma_yaw: 0.02 # [double] ループエッジのYaw標準偏差 [rad]
+      loop_huber_delta: 2.0 # [double] ループ外れ値抑制用Huber閾値 (マハラノビス距離)
+
+      periodic_optimize_every: 0 # [int] 0: ループ検出時のみ全体最適化 (Pi4最軽量)

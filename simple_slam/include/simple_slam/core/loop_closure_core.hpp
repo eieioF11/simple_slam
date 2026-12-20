@@ -2,233 +2,210 @@
 
 #include <algorithm>
 #include <cmath>
-#include <iterator>
 #include <mutex>
-#include <string>
 #include <vector>
 
 #include <Eigen/Dense>
 
-#include <pcl/common/transforms.h>
-#include <pcl/filters/voxel_grid.h>
-#include <pcl/kdtree/kdtree_flann.h>
-#include <pcl/point_cloud.h>
-#include <pcl/point_types.h>
-#include <pcl/registration/gicp.h>
-
-#ifndef USE_SMALL_GICP
-#define USE_SMALL_GICP
-#endif
-#include <small_gicp/pcl/pcl_registration.hpp>
+#include "simple_slam/core/types_2d.hpp"
 
 namespace simple_slam {
 
-  enum class LoopClosureStatus {
-    NONE,
-    DETECTED,
-    REJECTED_SCORE,
-    REJECTED_Z
-  };
+  enum class LoopClosureStatus { NONE, DETECTED, REJECTED_SCORE };
 
   struct loop_closure_config_t {
-    double search_radius        = 15.0;
-    int skip_recent_frames      = 50;
-    double fitness_score_thresh = 0.65;
-    double voxel_size           = 0.3;
+    double search_radius        = 3.0;  // [m]
+    int skip_recent_frames      = 25;   // exclude recent keyframes
+    int min_loop_interval       = 15;   // minimum frames between accepted loops
+    double fitness_score_thresh = 0.15; // [m] max inlier RMSE
+    double min_inlier_ratio     = 0.45; // minimum fraction of inlier points
+    double voxel_size           = 0.05; // [m]
 
-    int gicp_max_iterations         = 50;
-    int sgicp_num_threads           = 4;
-    int sgicp_correspondence_random = 20;
-    double sgicp_voxel_resolution   = 1.0;
-    std::string sgicp_reg_type      = "GICP";
+    int target_submap_radius = 4; // +/- keyframes around loop candidate
+    int source_submap_past   = 2; // past keyframes merged into source submap
 
-    int min_loop_interval        = 20;
-    int target_submap_radius     = 5;
-    int source_submap_past       = 2;
-    double fine_max_corr_dist    = 2.0;
-    double inlier_dist_thresh    = 1.0;
-    double min_inlier_ratio      = 0.30;
-    double max_z_diff            = 3.0;
+    // Coarse 2D correlative search
+    bool enable_coarse_search = true;
+    double coarse_grid_res    = 0.10;
+    double coarse_search_xy   = 1.5;
+    double coarse_search_yaw  = 0.60; // +/- rad (~35 deg)
+    double coarse_xy_step     = 0.15;
+    double coarse_yaw_step    = 0.087; // ~5 deg
+    double min_coarse_score   = 0.30;
+
+    // Fine 2D PL-ICP verification
+    int icp_max_iterations = 30;
+    double fine_max_corr   = 0.60;
+    double inlier_dist     = 0.25;
   };
 
   struct loop_keyframe_t {
-    int id = -1;
-    Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
-    pcl::PointCloud<pcl::PointXYZ>::Ptr cloud;
+    int id      = -1;
+    Pose2D pose = Pose2D::identity();
+    PointCloud2D cloud; // points in odom frame (as published by scan_matcher)
   };
 
   struct loop_closure_result_t {
-    LoopClosureStatus status      = LoopClosureStatus::NONE;
-    int target_id                 = -1;
-    int current_id                = -1;
-    double inlier_rmse            = 0.0;
-    double inlier_ratio           = 0.0;
-    Eigen::Matrix4d relative_pose = Eigen::Matrix4d::Identity();
+    LoopClosureStatus status = LoopClosureStatus::NONE;
+    int target_id            = -1;
+    int current_id           = -1;
+    double inlier_rmse       = 0.0;
+    double inlier_ratio      = 0.0;
+    double coarse_score      = 0.0;
+    Pose2D relative_pose     = Pose2D::identity(); // T_target^-1 * T_current_aligned
   };
 
   class LoopClosureCore {
   public:
     explicit LoopClosureCore(const loop_closure_config_t& config = loop_closure_config_t()) : cfg_(config) {}
 
-    loop_closure_result_t addKeyframeAndDetect(int kf_id,
-                                               const Eigen::Matrix4d& pose,
-                                               const pcl::PointCloud<pcl::PointXYZ>::Ptr& cloud) {
+    loop_closure_result_t addKeyframeAndDetect(int kf_id, const Pose2D& pose, const PointCloud2D& cloud) {
       loop_closure_result_t result;
-      if (!cloud) return result;
+      if (cloud.empty()) return result;
 
-      pcl::PointCloud<pcl::PointXYZ>::Ptr downsampled_cloud(new pcl::PointCloud<pcl::PointXYZ>);
-      pcl::VoxelGrid<pcl::PointXYZ> voxel_filter;
-      voxel_filter.setLeafSize(cfg_.voxel_size, cfg_.voxel_size, cfg_.voxel_size);
-      voxel_filter.setInputCloud(cloud);
-      voxel_filter.filter(*downsampled_cloud);
+      PointCloud2D downsampled = voxelDownsample2D(cloud, static_cast<float>(cfg_.voxel_size));
+      if (downsampled.empty()) return result;
 
       loop_keyframe_t kf;
       kf.id    = kf_id;
       kf.pose  = pose;
-      kf.cloud = downsampled_cloud;
+      kf.cloud = std::move(downsampled);
 
       std::lock_guard<std::mutex> lock(mtx_);
-      keyframes_.push_back(kf);
+      keyframes_.push_back(std::move(kf));
 
-      if (keyframes_.size() < static_cast<size_t>(cfg_.skip_recent_frames + 1)) {
+      if (keyframes_.size() <= static_cast<size_t>(cfg_.skip_recent_frames)) {
         return result;
       }
 
-      int loop_candidate_id       = -1;
-      double min_dist             = cfg_.search_radius;
-      Eigen::Vector3d current_pos = pose.block<3, 1>(0, 3);
+      const auto& current_kf = keyframes_.back();
+      if (last_loop_kf_id_ >= 0 && (current_kf.id - last_loop_kf_id_) < cfg_.min_loop_interval) {
+        return result;
+      }
 
-      for (size_t i = 0; i < keyframes_.size() - static_cast<size_t>(cfg_.skip_recent_frames); ++i) {
-        Eigen::Vector3d past_pos = keyframes_[i].pose.block<3, 1>(0, 3);
-        double dist_2d           = (current_pos.head<2>() - past_pos.head<2>()).norm();
+      int best_idx    = -1;
+      double min_dist = cfg_.search_radius;
+      const size_t search_end = keyframes_.size() - static_cast<size_t>(cfg_.skip_recent_frames);
 
-        if (dist_2d < min_dist) {
-          min_dist          = dist_2d;
-          loop_candidate_id = keyframes_[i].id;
+      for (size_t i = 0; i < search_end; ++i) {
+        const double d = std::hypot(current_kf.pose.x - keyframes_[i].pose.x, current_kf.pose.y - keyframes_[i].pose.y);
+        if (d < min_dist) {
+          min_dist = d;
+          best_idx = static_cast<int>(i);
         }
       }
 
-      if (loop_candidate_id != -1) {
-        result = verifyLoopClosureLocked(loop_candidate_id, kf);
+      if (best_idx >= 0) {
+        result = verifyLoopClosureLocked(static_cast<size_t>(best_idx), keyframes_.size() - 1);
       }
-
       return result;
     }
 
   private:
     loop_closure_config_t cfg_;
-    std::vector<loop_keyframe_t> keyframes_;
     std::mutex mtx_;
-    int last_matched_current_id_ = -1;
+    std::vector<loop_keyframe_t> keyframes_;
+    int last_loop_kf_id_ = -10000;
 
-    loop_closure_result_t verifyLoopClosureLocked(int target_id, const loop_keyframe_t& current_kf) {
+    loop_closure_result_t verifyLoopClosureLocked(size_t target_idx, size_t current_idx) {
       loop_closure_result_t result;
+      const auto& target_kf  = keyframes_[target_idx];
+      const auto& current_kf = keyframes_[current_idx];
 
-      if (last_matched_current_id_ != -1 && current_kf.id - last_matched_current_id_ < cfg_.min_loop_interval) {
+      result.target_id  = target_kf.id;
+      result.current_id = current_kf.id;
+
+      // Build target submap in target_kf's local frame (so coordinates are small & well-conditioned)
+      const Pose2D target_inv = target_kf.pose.inverse();
+      PointCloud2D target_submap;
+      const size_t t_beg = (target_idx > static_cast<size_t>(cfg_.target_submap_radius))
+                               ? (target_idx - static_cast<size_t>(cfg_.target_submap_radius))
+                               : 0;
+      const size_t t_end = std::min(keyframes_.size(), target_idx + static_cast<size_t>(cfg_.target_submap_radius) + 1);
+      for (size_t i = t_beg; i < t_end; ++i) {
+        PointCloud2D local_pts = transformCloud2D(keyframes_[i].cloud, target_inv);
+        target_submap.insert(target_submap.end(), local_pts.begin(), local_pts.end());
+      }
+      target_submap = voxelDownsample2D(target_submap, static_cast<float>(cfg_.voxel_size));
+
+      // Build source submap in current_kf's local frame
+      const Pose2D current_inv = current_kf.pose.inverse();
+      PointCloud2D source_submap;
+      const size_t s_beg = (current_idx > static_cast<size_t>(cfg_.source_submap_past))
+                               ? (current_idx - static_cast<size_t>(cfg_.source_submap_past))
+                               : 0;
+      for (size_t i = s_beg; i <= current_idx; ++i) {
+        PointCloud2D local_pts = transformCloud2D(keyframes_[i].cloud, current_inv);
+        source_submap.insert(source_submap.end(), local_pts.begin(), local_pts.end());
+      }
+      source_submap = voxelDownsample2D(source_submap, static_cast<float>(cfg_.voxel_size));
+
+      if (target_submap.size() < 20 || source_submap.size() < 15) {
         return result;
       }
 
-      auto target_it =
-          std::find_if(keyframes_.begin(), keyframes_.end(), [target_id](const loop_keyframe_t& k) { return k.id == target_id; });
-      if (target_it == keyframes_.end()) return result;
+      // Initial relative pose estimate: T_target^-1 * T_current
+      Pose2D init_rel = target_kf.pose.between(current_kf.pose);
 
-      int target_idx = static_cast<int>(std::distance(keyframes_.begin(), target_it));
-      int t_start    = std::max(0, target_idx - cfg_.target_submap_radius);
-      int t_end      = std::min(static_cast<int>(keyframes_.size()) - 1, target_idx + cfg_.target_submap_radius);
+      // Step 1: Coarse 2D correlative search
+      Pose2D coarse_rel = init_rel;
+      if (cfg_.enable_coarse_search) {
+        Correlative2DConfig c_cfg;
+        c_cfg.grid_resolution   = cfg_.coarse_grid_res;
+        c_cfg.search_xy         = cfg_.coarse_search_xy;
+        c_cfg.search_yaw        = cfg_.coarse_search_yaw;
+        c_cfg.xy_step           = cfg_.coarse_xy_step;
+        c_cfg.yaw_step          = cfg_.coarse_yaw_step;
+        c_cfg.blur_radius_cells = 2;
 
-      pcl::PointCloud<pcl::PointXYZ>::Ptr target_world(new pcl::PointCloud<pcl::PointXYZ>);
-      for (int i = t_start; i <= t_end; ++i) {
-        *target_world += *keyframes_[i].cloud;
-      }
-      pcl::PointCloud<pcl::PointXYZ>::Ptr target_cloud(new pcl::PointCloud<pcl::PointXYZ>);
-      pcl::transformPointCloud(*target_world, *target_cloud, target_it->pose.inverse().cast<float>());
-
-      int cur_idx = static_cast<int>(keyframes_.size()) - 1;
-      int s_start = std::max(0, cur_idx - cfg_.source_submap_past);
-      pcl::PointCloud<pcl::PointXYZ>::Ptr source_world(new pcl::PointCloud<pcl::PointXYZ>);
-      for (int i = s_start; i <= cur_idx; ++i) {
-        *source_world += *keyframes_[i].cloud;
-      }
-      pcl::PointCloud<pcl::PointXYZ>::Ptr source_cloud(new pcl::PointCloud<pcl::PointXYZ>);
-      pcl::transformPointCloud(*source_world, *source_cloud, current_kf.pose.inverse().cast<float>());
-
-      if (target_cloud->empty() || source_cloud->empty()) {
-        return result;
+        Correlative2DResult c_res = correlativeSearch2D(source_submap, target_submap, init_rel, c_cfg);
+        result.coarse_score       = c_res.score;
+        if (!c_res.valid || c_res.score < cfg_.min_coarse_score) {
+          result.status = LoopClosureStatus::REJECTED_SCORE;
+          return result;
+        }
+        coarse_rel = c_res.best_pose;
       }
 
-      Eigen::Matrix4d initial_guess   = Eigen::Matrix4d::Identity();
-      initial_guess.block<3, 3>(0, 0) = target_it->pose.block<3, 3>(0, 0).transpose() * current_kf.pose.block<3, 3>(0, 0);
+      // Step 2: Fine 2D Point-to-Line ICP alignment
+      SpatialHashGrid2D target_grid;
+      target_grid.build(target_submap, static_cast<float>(std::max(0.15, cfg_.fine_max_corr * 0.5)));
 
-      pcl::PointCloud<pcl::PointXYZ> aligned_cloud;
-      Eigen::Matrix4d relative_pose = initial_guess;
+      Icp2DConfig icp_cfg;
+      icp_cfg.max_iterations      = cfg_.icp_max_iterations;
+      icp_cfg.max_corr_dist       = cfg_.fine_max_corr;
+      icp_cfg.huber_delta         = 0.15;
+      icp_cfg.use_point_to_line   = true;
+      icp_cfg.min_correspondences = 15;
 
-#ifdef USE_SMALL_GICP
-      small_gicp::RegistrationPCL<pcl::PointXYZ, pcl::PointXYZ> coarse;
-      coarse.setInputTarget(target_cloud);
-      coarse.setInputSource(source_cloud);
-      coarse.setMaximumIterations(cfg_.gicp_max_iterations);
-      coarse.setNumThreads(cfg_.sgicp_num_threads);
-      coarse.setCorrespondenceRandomness(cfg_.sgicp_correspondence_random);
-      coarse.setMaxCorrespondenceDistance(cfg_.search_radius);
-      coarse.setRegistrationType("GICP");
-      coarse.align(aligned_cloud, initial_guess.cast<float>());
+      Icp2DResult icp_res = alignPointToLineICP2D(source_submap, target_grid, coarse_rel, icp_cfg);
 
-      small_gicp::RegistrationPCL<pcl::PointXYZ, pcl::PointXYZ> fine;
-      fine.setInputTarget(target_cloud);
-      fine.setInputSource(source_cloud);
-      fine.setMaximumIterations(cfg_.gicp_max_iterations);
-      fine.setNumThreads(cfg_.sgicp_num_threads);
-      fine.setCorrespondenceRandomness(cfg_.sgicp_correspondence_random);
-      fine.setMaxCorrespondenceDistance(cfg_.fine_max_corr_dist);
-      fine.setRegistrationType("GICP");
-      fine.align(aligned_cloud, coarse.getFinalTransformation());
-      relative_pose = fine.getFinalTransformation().cast<double>();
-#else
-      pcl::GeneralizedIterativeClosestPoint<pcl::PointXYZ, pcl::PointXYZ> gicp;
-      gicp.setInputTarget(target_cloud);
-      gicp.setInputSource(source_cloud);
-      gicp.setMaximumIterations(cfg_.gicp_max_iterations);
-      gicp.setMaxCorrespondenceDistance(cfg_.search_radius);
-      gicp.align(aligned_cloud, initial_guess.cast<float>());
-      relative_pose = gicp.getFinalTransformation().cast<double>();
-#endif
-
-      pcl::KdTreeFLANN<pcl::PointXYZ> kdtree;
-      kdtree.setInputCloud(target_cloud);
-      int inlier_count              = 0;
-      double sq_dist_sum            = 0.0;
-      const double inlier_thresh_sq = cfg_.inlier_dist_thresh * cfg_.inlier_dist_thresh;
-
-      std::vector<int> idx(1);
-      std::vector<float> sq_dist(1);
-      for (const auto& pt : aligned_cloud.points) {
-        if (kdtree.nearestKSearch(pt, 1, idx, sq_dist) > 0 && sq_dist[0] < inlier_thresh_sq) {
-          inlier_count++;
-          sq_dist_sum += sq_dist[0];
+      // Step 3: Strict inlier evaluation using inlier_dist
+      PointCloud2D aligned_src = transformCloud2D(source_submap, icp_res.pose);
+      const float inlier_d     = static_cast<float>(cfg_.inlier_dist);
+      double sum_d2            = 0.0;
+      int inlier_cnt           = 0;
+      for (const auto& p : aligned_src) {
+        float d2 = 0.0f;
+        if (target_grid.findNearest(p, inlier_d, d2)) {
+          sum_d2 += static_cast<double>(d2);
+          ++inlier_cnt;
         }
       }
 
-      double inlier_ratio = aligned_cloud.empty() ? 0.0 : static_cast<double>(inlier_count) / aligned_cloud.size();
-      double inlier_rmse  = (inlier_count > 0) ? std::sqrt(sq_dist_sum / inlier_count) : 999.0;
+      const double inlier_ratio = static_cast<double>(inlier_cnt) / static_cast<double>(aligned_src.size());
+      const double inlier_rmse  = (inlier_cnt > 0) ? std::sqrt(sum_d2 / static_cast<double>(inlier_cnt)) : 999.0;
 
-      result.target_id     = target_id;
-      result.current_id    = current_kf.id;
       result.inlier_rmse   = inlier_rmse;
       result.inlier_ratio  = inlier_ratio;
-      result.relative_pose = relative_pose;
+      result.relative_pose = icp_res.pose;
 
-      if (inlier_ratio < cfg_.min_inlier_ratio || inlier_rmse > cfg_.fitness_score_thresh) {
+      if (inlier_cnt >= 15 && inlier_ratio >= cfg_.min_inlier_ratio && inlier_rmse <= cfg_.fitness_score_thresh) {
+        result.status    = LoopClosureStatus::DETECTED;
+        last_loop_kf_id_ = current_kf.id;
+      } else {
         result.status = LoopClosureStatus::REJECTED_SCORE;
-        return result;
       }
-
-      if (std::abs(relative_pose(2, 3)) > cfg_.max_z_diff) {
-        result.status = LoopClosureStatus::REJECTED_Z;
-        return result;
-      }
-
-      last_matched_current_id_ = current_kf.id;
-      result.status            = LoopClosureStatus::DETECTED;
       return result;
     }
   };

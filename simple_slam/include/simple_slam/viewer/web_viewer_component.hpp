@@ -75,12 +75,12 @@ namespace simple_slam {
       odom_frame_id_ = param<std::string>("web_viewer.odom_frame_id", "odom");
       base_frame_id_ = param<std::string>("web_viewer.base_frame_id", "base_link");
 
-      max_global_points_  = static_cast<size_t>(param<int>("web_viewer.max_global_points", 300000));
-      max_local_points_   = static_cast<size_t>(param<int>("web_viewer.max_local_points", 100000));
-      max_current_points_ = static_cast<size_t>(param<int>("web_viewer.max_current_points", 50000));
+      max_global_points_  = static_cast<size_t>(param<int>("web_viewer.max_global_points", 50000));
+      max_local_points_   = static_cast<size_t>(param<int>("web_viewer.max_local_points", 15000));
+      max_current_points_ = static_cast<size_t>(param<int>("web_viewer.max_current_points", 3000));
 
-      double pose_rate_hz          = param<double>("web_viewer.pose_publish_rate", 20.0);
-      double current_cloud_rate_hz = param<double>("web_viewer.current_cloud_rate", 10.0);
+      double pose_rate_hz          = param<double>("web_viewer.pose_publish_rate", 10.0);
+      double current_cloud_rate_hz = param<double>("web_viewer.current_cloud_rate", 5.0);
       current_cloud_min_period_    = (current_cloud_rate_hz > 0.0) ? (1.0 / current_cloud_rate_hz) : 0.0;
 
       tf_buffer_   = std::make_unique<tf2_ros::Buffer>(this->get_clock());

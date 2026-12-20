@@ -7,9 +7,6 @@
 #include <utility>
 #include <vector>
 
-#include <Eigen/Dense>
-
-#include <geometry_msgs/msg/pose.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
@@ -21,25 +18,22 @@
 #include <message_filters/sync_policies/exact_time.h>
 #include <message_filters/synchronizer.h>
 
-#include <pcl/point_cloud.h>
-#include <pcl/point_types.h>
-#include <pcl_conversions/pcl_conversions.h>
-
 #include "extension_node/extension_node.hpp"
 #include "simple_slam/core/map_builder_core.hpp"
+#include "simple_slam/core/ros_cloud_utils.hpp"
 
 namespace simple_slam {
 
   class MapBuilder : public ext_rclcpp::ExtensionNode {
   public:
     MapBuilder(const rclcpp::NodeOptions& options = rclcpp::NodeOptions()) : ext_rclcpp::ExtensionNode("map_builder", options) {
-      RCLCPP_INFO(this->get_logger(), "Starting Map Builder Node...");
+      RCLCPP_INFO(this->get_logger(), "Starting Lightweight 2D Map Builder Node...");
 
       map_builder_config_t cfg;
-      cfg.global_voxel_size = param<double>("map_builder.global_voxel_size", 0.2);
+      cfg.global_voxel_size = param<double>("map_builder.global_voxel_size", 0.05);
       cfg.grid_resolution   = param<double>("map_builder.grid_resolution", 0.05);
-      cfg.z_min_filter      = param<double>("map_builder.z_min_filter", 0.1);
-      cfg.z_max_filter      = param<double>("map_builder.z_max_filter", 1.5);
+      cfg.grid_padding      = param<double>("map_builder.grid_padding", 1.0);
+      cfg.max_ray_range     = param<double>("map_builder.max_ray_range", 20.0);
 
       core_ = std::make_unique<MapBuilderCore>(cfg);
 
@@ -52,7 +46,7 @@ namespace simple_slam {
       odom_sub_.subscribe(this, "scan_matcher/keyframe_odom");
       cloud_sub_.subscribe(this, "scan_matcher/out_points");
 
-      sync_ = std::make_shared<message_filters::Synchronizer<SyncPolicy>>(SyncPolicy(10), odom_sub_, cloud_sub_);
+      sync_ = std::make_shared<message_filters::Synchronizer<SyncPolicy>>(SyncPolicy(20), odom_sub_, cloud_sub_);
       sync_->registerCallback(std::bind(&MapBuilder::keyframeCallback, this, std::placeholders::_1, std::placeholders::_2));
 
       save_map_srv_ = this->create_service<std_srvs::srv::Trigger>(
@@ -71,15 +65,6 @@ namespace simple_slam {
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr global_map_pub_;
     rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr grid_map_pub_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_map_srv_;
-
-    static Eigen::Matrix4d toEigenPose(const geometry_msgs::msg::Pose& p) {
-      Eigen::Matrix4d pose   = Eigen::Matrix4d::Identity();
-      pose.block<3, 3>(0, 0) = Eigen::Quaterniond(p.orientation.w, p.orientation.x, p.orientation.y, p.orientation.z).normalized().toRotationMatrix();
-      pose(0, 3)             = p.position.x;
-      pose(1, 3)             = p.position.y;
-      pose(2, 3)             = p.position.z;
-      return pose;
-    }
 
     void saveMapService(const std::shared_ptr<std_srvs::srv::Trigger::Request> req, std::shared_ptr<std_srvs::srv::Trigger::Response> res) {
       (void)req;
@@ -106,15 +91,13 @@ namespace simple_slam {
         return;
       }
 
-      Eigen::Matrix4d pose = toEigenPose(odom_msg->pose.pose);
-      pcl::PointCloud<pcl::PointXYZ>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZ>);
-      pcl::fromROSMsg(*cloud_msg, *cloud);
-
+      Pose2D pose        = poseMsgToPose2D(odom_msg->pose.pose);
+      PointCloud2D cloud = rosMsgToPointCloud2D(*cloud_msg);
       core_->addKeyframe(kf_id, pose, cloud);
     }
 
     void pathCallback(const nav_msgs::msg::Path::SharedPtr path_msg) {
-      std::vector<std::pair<int, Eigen::Matrix4d>> optimized_poses;
+      std::vector<std::pair<int, Pose2D>> optimized_poses;
       optimized_poses.reserve(path_msg->poses.size());
 
       for (const auto& pose_stamped : path_msg->poses) {
@@ -124,7 +107,7 @@ namespace simple_slam {
         } catch (const std::exception&) {
           continue;
         }
-        optimized_poses.emplace_back(id, toEigenPose(pose_stamped.pose));
+        optimized_poses.emplace_back(id, poseMsgToPose2D(pose_stamped.pose));
       }
 
       map_build_result_t res = core_->buildMap(optimized_poses);
@@ -132,11 +115,8 @@ namespace simple_slam {
         return;
       }
 
-      if (res.global_cloud && !res.global_cloud->empty()) {
-        sensor_msgs::msg::PointCloud2 map_msg;
-        pcl::toROSMsg(*res.global_cloud, map_msg);
-        map_msg.header = path_msg->header;
-        global_map_pub_->publish(map_msg);
+      if (!res.global_cloud.empty()) {
+        global_map_pub_->publish(pointCloud2DToRosMsg(res.global_cloud, path_msg->header.frame_id, path_msg->header.stamp));
       }
 
       if (!res.grid_map.empty()) {

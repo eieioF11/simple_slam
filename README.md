@@ -1,112 +1,49 @@
-# simple_slam
+# simple_slam (Lite 2D Edition)
 
-`simple_slam` is a ROS 2 package for LiDAR SLAM with loop closure, pose graph optimization, map building, and 3D visualization.
+`simple_slam` Lite 2D is an ultra-lightweight **2D LiDAR + IMU SLAM** system for ROS 2 designed to run comfortably on a **Raspberry Pi 4 (4 GB RAM)** with **Web Viewer only** (Iridescence, PCL, GTSAM, and `small_gicp` have been completely removed).
 
-The repository provides two implementations:
+All core SLAM algorithms are implemented purely in **C++17 + Eigen3** on SE(2):
 
-- **v1**: scan-matching based SLAM using `scan_matcher` (ICP/NDT/GICP/Small GICP). It does not use LiDAR-inertial odometry or IMU data.
-- **v2**: tightly coupled LiDAR-inertial odometry using `lio_odometry` and GTSAM.
-
-Both implementations are organized as composable ROS 2 components. The launch file for v1 uses `simple_slam_v1.launch.py` or `simple_slam_2D_v1.launch.py`; v2 uses `simple_slam.launch.py`.
-
-## Features
-
-- 3D or 2D scan matching in v1
-- Tightly coupled LiDAR-inertial odometry with GTSAM in v2
-- Local and global point-cloud map generation
-- Loop-constraint detection and pose graph optimization
-- TF broadcasting for `odom` and `base_link`
-- Iridescence-based 3D visualization
-- Browser-based 3D Web Viewer (accessible from PC/mobile on the same LAN, with SLAM launch control, rosbag recording/management, system resource gauges, and host shutdown)
-- Composable nodes for intra-process communication
+- **Frontend (`scan_matcher`)**: `sensor_msgs/LaserScan` (`/scan`) + `sensor_msgs/Imu` (`/imu`)
+  - Automatic stationary gyro-Z bias calibration, IMU yaw prediction, and per-ray scan deskewing (with automatic fallback to scan-only constant-velocity prediction when IMU is unavailable)
+  - Fast 2D Point-to-Line ICP (PL-ICP) with Huber robust loss, cached 2D spatial hash grid local map, and 2D correlative fallback
+- **Loop Closure (`loop_closure`)**: 2D radius search + 2D correlative coarse search + fine 2D PL-ICP verification
+- **Backend (`pose_graph_optimizer`)**: Pure Eigen3 sparse Cholesky (`SimplicialLDLT`) 2D SE(2) Gauss-Newton / Levenberg-Marquardt optimizer with Huber robust kernel on loop constraints
+- **Map Builder (`map_builder`)**: Incremental Bayesian log-odds 2D `OccupancyGrid` (`/map`) + 2D global point cloud + pure C++ `save_map` (`map.pgm`, `map.yaml`, `map.pcd`)
+- **Web Viewer (`simple_slam`)**: Zero-external-JS browser viewer defaulting to **2D Map** view (with live scan, trajectory, robot pose, SLAM launcher, Rosbag recorder/manager, YAML parameter editor, JSK-style CPU/Mem/Temp/Disk gauges, and host shutdown)
 
 ## Package Structure
 
 ```text
 simple_slam/
-├── simple_slam/             # Launch files, configuration, and the viewer component
-├── scan_matcher/            # v1 scan-matching based SLAM
-├── lio_odometry/            # Tightly coupled LiDAR-inertial odometry
-├── loop_closure/            # Loop-constraint detection
-├── map_builder/             # Point-cloud and occupancy-grid map generation
-├── pose_graph_optimizer/    # Pose graph optimization
-├── small_gicp/              # Small GICP library submodule
+├── simple_slam/             # Pure-Eigen3 2D core headers, Web Viewer, 2D launch & config
+├── scan_matcher/            # 2D LiDAR + IMU scan matcher frontend
+├── loop_closure/            # 2D loop closure detector
+├── pose_graph_optimizer/    # Pure Eigen3 2D SE(2) pose graph optimizer
+├── map_builder/             # Incremental 2D OccupancyGrid & map saver
 └── docker/                  # Docker Compose configuration
 ```
 
-The workspace also requires the `common_utils` and `extension_node` packages from [ros2_common_tools](https://github.com/eieioF11/ros2_common_tools).
+The workspace also requires `common_utils` and `extension_node` from [ros2_common_tools](https://github.com/eieioF11/ros2_common_tools).
 
-## ROS 2 and System Dependencies
+## Minimal Dependencies (Raspberry Pi 4 Friendly)
 
-The package uses the following ROS 2 dependencies:
+No PCL, GTSAM, Iridescence, OpenGL, GLFW, TBB, or `small_gicp` required!
 
-- `rclcpp`
-- `rclcpp_components`
-- `std_msgs`
-- `sensor_msgs`
-- `nav_msgs`
-- `std_srvs`
-- `tf2_ros`
-- `tf2`
-- `tf2_geometry_msgs`
-- `laser_geometry`
-- `pcl_conversions`
-
-It also depends on PCL, TBB, OpenMP, Eigen, Iridescence, spdlog, and the bundled `small_gicp` submodule. GTSAM is required only by the v2 `lio_odometry` implementation.
-
-### Ubuntu packages
-
-Add the third-party package repository:
-
-```bash
-curl -s https://koide3.github.io/ppa/setup_ppa.sh | sudo bash
-```
-
-Install the system packages:
+### Ubuntu / Raspberry Pi OS (Ubuntu 24.04 + ROS 2 Jazzy)
 
 ```bash
 sudo apt update
 sudo apt install -y \
-  build-essential cmake libomp-dev libspdlog-dev libfmt-dev \
-  libglm-dev libglfw3-dev libpng-dev libjpeg-dev libboost-all-dev \
-  libpcl-dev libtbb-dev libeigen3-dev libiridescence-dev
-```
-
-### GTSAM
-
-The v2 implementation uses GTSAM 4.2.0:
-
-```bash
-git clone https://github.com/borglab/gtsam.git
-cd gtsam
-git checkout 4.3a0
-
-cmake -S . -B build \
-  -DGTSAM_BUILD_EXAMPLES_ALWAYS=OFF \
-  -DGTSAM_BUILD_TESTS=OFF \
-  -DGTSAM_WITH_TBB=OFF \
-  -DGTSAM_USE_SYSTEM_EIGEN=ON \
-  -DGTSAM_BUILD_WITH_MARCH_NATIVE=OFF
-cmake --build build --parallel "$(nproc)"
-sudo cmake --install build
-sudo ldconfig
+  build-essential cmake libeigen3-dev libboost-dev libboost-system-dev
 ```
 
 ## Workspace Setup
 
-Initialize the repository submodules and install `ros2_common_tools` in the same ROS 2 workspace:
-
 ```bash
-cd ~/ros2_ws/src/simple_slam
-git submodule update --init --recursive
-
 cd ~/ros2_ws/src
 git clone -b jazzy --recursive https://github.com/eieioF11/ros2_common_tools.git
-```
 
-From the Jazzy ROS 2 environment, install ROS dependencies:
-
-```bash
 cd ~/ros2_ws
 source /opt/ros/jazzy/setup.bash
 rosdep install --from-paths src --ignore-src -r -y
@@ -114,95 +51,46 @@ rosdep install --from-paths src --ignore-src -r -y
 
 ## Build
 
-Build all packages required by this repository:
+On Raspberry Pi 4 (4 GB RAM), limiting parallel workers to 2 keeps peak build memory low:
 
 ```bash
 cd ~/ros2_ws
 source /opt/ros/jazzy/setup.bash
-colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
+colcon build --symlink-install --parallel-workers 2 \
+  --packages-select simple_slam scan_matcher loop_closure pose_graph_optimizer map_builder \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release
 source install/setup.bash
-```
-
-To build the repository packages explicitly, use:
-
-```bash
-colcon build --symlink-install \
-  --packages-select small_gicp scan_matcher lio_odometry loop_closure \
-  map_builder pose_graph_optimizer simple_slam
 ```
 
 ## Run
 
-### v1: scan-matching SLAM
-
-v1 uses `scan_matcher` and does not use `lio_odometry` or IMU data.
-
-For 3D point-cloud input:
+### 1. All-in-one (2D SLAM + Web Viewer)
 
 ```bash
-ros2 launch simple_slam simple_slam_v1.launch.py
+ros2 launch simple_slam simple_slam_2d_web.launch.py \
+  scan_topic:=/scan imu_topic:=/imu web_port:=8080
 ```
 
-The 3D v1 launch remaps `in_points` to `/velodyne_points`.
-
-For 2D `LaserScan` input:
-
-```bash
-ros2 launch simple_slam simple_slam_2D_v1.launch.py
-```
-
-The 2D v1 launch remaps `in_scan` to `/scan`.
-
-Both v1 launch files start the scan matcher, pose graph optimizer, map builder, loop closure, and viewer components.
-
-### v2: LiDAR-inertial SLAM
-
-v2 uses tightly coupled LiDAR-inertial odometry and requires both point-cloud and IMU input.
-
-```bash
-ros2 launch simple_slam simple_slam.launch.py
-```
-
-The v2 launch starts LiDAR-inertial odometry, pose graph optimization, map building, loop closure, and visualization:
-
-```bash
-# Filename variant (currently equivalent to the standard v2 launch)
-ros2 launch simple_slam simple_slam_no_viewer.launch.py
-
-# Simulation/rosbag variant with use_sim_time enabled
-ros2 launch simple_slam simple_slam_sim.launch.py
-```
-
-The v2 launch files remap the inputs to:
-
-```text
-Point cloud: /livox/lidar
-IMU:         /livox/imu
-```
-
-For v2, remap `in_points` and `imu` or update the launch file when using another sensor. v1 needs only `in_points` for 3D or `in_scan` for 2D.
-
-### Web Viewer
-
-Launch the Web Viewer standalone (recommended when starting/stopping SLAM from the browser):
+### 2. Standalone Web Viewer (launch/stop SLAM from browser)
 
 ```bash
 ros2 launch simple_slam web_viewer.launch.py web_port:=8080
 ```
 
-Or launch SLAM together with the Web Viewer:
+Then open `http://<raspberry-pi-ip>:8080` from any PC, tablet, or smartphone on the same network, and start `simple_slam_2d.launch.py` from the top **SLAM** button.
+
+### 3. Headless 2D SLAM only (no Web Viewer)
 
 ```bash
-ros2 launch simple_slam simple_slam_web.launch.py web_port:=8080
+ros2 launch simple_slam simple_slam_2d.launch.py \
+  scan_topic:=/scan imu_topic:=/imu
 ```
 
-Open `http://<host-ip>:8080` from a browser on any PC, tablet, or smartphone on the same network. If a firewall is enabled, allow the port (e.g., `sudo ufw allow 8080/tcp`).
+If a firewall is enabled, allow port `8080/tcp` (e.g., `sudo ufw allow 8080/tcp`).
 
-Parameters can be configured in `simple_slam/config/web_viewer_param.yaml` (such as `host`, `port`, `launch_dir`, `default_rosbag_dir`, and `shutdown_command`).
+### Host Shutdown Permission (Polkit)
 
-#### Host Shutdown Permission (Polkit)
-
-To use the **Shutdown** button in the Web Viewer without interactive password authentication (including over SSH or headless setups), add a Polkit rule for the current user (`$USER`):
+To use the **Shutdown** button in the Web Viewer without interactive password authentication (including over SSH or headless Raspberry Pi setups), add a Polkit rule for the current user (`$USER`):
 
 ```bash
 sudo tee /etc/polkit-1/rules.d/50-allow-simple-slam-poweroff.rules <<EOF
@@ -221,59 +109,31 @@ EOF
 
 ## Configuration
 
-The YAML parameter files are under:
+YAML parameter files (also editable live from the Web Viewer under **Manage → Parameters (YAML)**):
 
 ```text
-simple_slam/config/3D_v1/
-simple_slam/config/2D_v1/
-simple_slam/config/3D/
-simple_slam/config/3D_sim/
+simple_slam/config/2D/scan_matcher_param.yaml
+simple_slam/config/2D/loop_closure_param.yaml
+simple_slam/config/2D/pose_graph_optimizer_param.yaml
+simple_slam/config/2D/map_builder_param.yaml
 simple_slam/config/web_viewer_param.yaml
 ```
 
-v1 settings include the scan-matcher type, voxel and keyframe thresholds, and registration parameters. v2 settings add LiDAR/IMU extrinsics and IMU noise parameters.
+## Runtime Topics & TF
 
-## Runtime Topics
-
-Inputs:
-
-```text
-# v1 3D
-in_points
-
-# v1 2D
-in_scan
-
-# v2
-in_points
-imu
-```
-
-Selected outputs:
-
-```text
-scan_matcher/out_points
-scan_matcher/local_map
-scan_matcher/keyframe_odom
-optimized_path
-map_builder/global_map
-map
-loop_closure/constraint
-factor_graph_markers
-```
-
-## Docker
-
-A Docker Compose configuration is provided in `docker/docker-compose.yml`. It is intended as a development environment and may require host-specific workspace and display settings. The container setup is not a packaged ROS 2 deployment.
-
-## Notes
-
-- The C++17 build is configured with `-O3` and optional OpenMP support.
-- Source the ROS 2 and workspace environments before launching:
-
-  ```bash
-  source /opt/ros/jazzy/setup.bash
-  source ~/ros2_ws/install/setup.bash
-  ```
-
-- Check topic names with `ros2 topic list` and active parameters with `ros2 param list`.
+- **Inputs**:
+  - `in_scan` (`sensor_msgs/LaserScan`, default remapped to `/scan`)
+  - `imu` (`sensor_msgs/Imu`, default remapped to `/imu`, optional fallback if absent)
+- **TF Tree**:
+  - `map -> odom` (`pose_graph_optimizer`)
+  - `odom -> base_link` (`scan_matcher`)
+- **Outputs**:
+  - `map` (`nav_msgs/OccupancyGrid`)
+  - `map_builder/global_map` (`sensor_msgs/PointCloud2`)
+  - `scan_matcher/local_map` (`sensor_msgs/PointCloud2`)
+  - `scan_matcher/out_points` (`sensor_msgs/PointCloud2`)
+  - `scan_matcher/keyframe_odom` (`nav_msgs/Odometry`)
+  - `loop_closure/constraint` (`nav_msgs/Odometry`)
+  - `optimized_path` (`nav_msgs/Path`)
+- **Services**:
+  - `save_map` (`std_srvs/Trigger`): saves `map.pgm`, `map.yaml`, and `map.pcd` under `~/map/<timestamp>/`

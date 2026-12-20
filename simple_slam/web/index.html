@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="theme-color" content="#161b24" />
-  <title>simple_slam Web Viewer</title>
+  <title>simple_slam 2D Web Viewer</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -16,7 +16,7 @@
     <header class="topbar">
       <div class="topbar-brand">
         <span class="status-dot" id="conn-dot" title="WebSocket status"></span>
-        <span class="brand-title">simple_slam</span>
+        <span class="brand-title">simple_slam 2D</span>
         <span class="conn-label" id="conn-label">Connecting...</span>
       </div>
 
@@ -205,21 +205,21 @@
 
     <!-- Main Workspace -->
     <main class="workspace">
-      <!-- 3D View Container (Global / Local / Split) -->
-      <section class="view-pane active" id="pane-3d">
+      <!-- JSK-style PieChart Overlay HUD (shown on 2D & Point Map views) -->
+      <div class="jsk-overlay" id="jsk-overlay" title="Click for detailed System Monitor"></div>
+
+      <!-- Point Cloud View Container (Point Map / Local) -->
+      <section class="view-pane" id="pane-3d">
         <div class="viewport-grid" id="viewport-grid" data-layout="global">
           <div class="viewport-box" id="vp-global">
-            <div class="viewport-badge">Global Map (3D)</div>
+            <div class="viewport-badge">Global Point Map (2D)</div>
             <canvas id="canvas-global"></canvas>
           </div>
           <div class="viewport-box" id="vp-local">
-            <div class="viewport-badge">Local Map (3D)</div>
+            <div class="viewport-badge">Local Scan &amp; Map</div>
             <canvas id="canvas-local"></canvas>
           </div>
         </div>
-
-        <!-- JSK-style PieChart Overlay HUD on 3D Viewport -->
-        <div class="jsk-overlay" id="jsk-overlay" title="Click for detailed System Monitor"></div>
 
         <!-- Bottom-Left Compact Telemetry HUD (tap on mobile to collapse/expand) -->
         <div class="hud-telemetry" id="hud-telemetry" title="Tap to toggle compact view">
@@ -294,8 +294,8 @@
         </aside>
       </section>
 
-      <!-- 2D Occupancy Grid View -->
-      <section class="view-pane" id="pane-grid">
+      <!-- 2D Occupancy Grid View (Default) -->
+      <section class="view-pane active" id="pane-grid">
         <div class="grid-toolbar">
           <span id="grid-info">Waiting for /map OccupancyGrid...</span>
           <button class="mini-btn" id="btn-grid-fit">Fit Map</button>

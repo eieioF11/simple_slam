@@ -1,0 +1,57 @@
+/**:
+  ros__parameters:
+    scan_matcher:
+      odom_frame_id: "odom" # [string] オドメトリ座標系のフレームID
+      base_frame_id: "base_link" # [string] ロボットベース座標系のフレームID
+      use_scan_tf: true # [bool] LiDARフレームからbase_linkへのTF変換を適用するか
+
+      min_range: 0.15 # [double] 有効スキャン最小距離 [m]
+      max_range: 20.0 # [double] 有効スキャン最大距離 [m]
+
+      imu:
+        enable: true # [bool] IMUジャイロによるヨー予測・歪み補正を有効化 (未受信時は自動フォールバック)
+        enable_deskew: true # [bool] スキャン中回転・移動による点群歪み補正を有効化
+        auto_calibrate_bias: true # [bool] 起動時の静止サンプルでジャイロZバイアスを自動推定
+        init_samples: 50 # [int] バイアス推定に使うサンプル数
+        gyro_scale: 1.0 # [double] 角速度スケール補正係数
+        timeout_sec: 0.5 # [double] IMU途切れ判定タイムアウト [s]
+        max_yaw_rate: 6.0 # [double] 異常値カット用最大ヨー角速度 [rad/s]
+        q_base_imu: [0.0, 0.0, 0.0, 1.0] # [double[4]] base_link<-imu の回転クォータニオン [qx, qy, qz, qw]
+
+      voxel_grid:
+        size: 0.05 # [double] 2Dボクセルダウンサンプリング間隔 [m]
+
+      radius_outlier_removal:
+        radius: 0.15 # [double] 外れ値除去の検索半径 [m]
+        min_neighbors: 2 # [int] 有効点とみなす最小近傍点数 (0で無効)
+
+      keyframe:
+        min_trans: 0.20 # [double] キーフレーム追加の最小並進距離 [m]
+        min_rot: 0.15 # [double] キーフレーム追加の最小回転量 [rad]
+
+      local_map:
+        window_size: 15 # [int] ローカルマップに保持する直近キーフレーム数
+        voxel_size: 0.05 # [double] ローカルマップのボクセル解像度 [m]
+        publish_rate: 2.0 # [double] ローカルマップ配信レート [Hz] (Pi4省負荷)
+
+      stop_velocity:
+        trans: 0.015 # [double] 静止判定の並進閾値 [m/frame]
+        rot: 0.01 # [double] 静止判定の回転閾値 [rad/frame]
+
+      icp:
+        use_point_to_line: true # [bool] Point-to-Line ICP (PL-ICP) を有効化
+        max_iterations: 25 # [int] ICP最大反復回数
+        max_correspondence_distance: 0.50 # [double] 最大対応点距離 [m]
+        trans_epsilon: 0.0001 # [double] 並進収束閾値 [m]
+        rot_epsilon: 0.0001 # [double] 回転収束閾値 [rad]
+        huber_delta: 0.15 # [double] Huberロバスト損失の閾値 [m]
+        lm_damping: 0.001 # [double] Levenberg-Marquardt減衰係数
+        max_line_seg_dist: 0.35 # [double] 局所直線とみなす隣接点間最大距離 [m]
+        min_correspondences: 12 # [int] 最小有効対応点数
+
+      fallback:
+        enable: true # [bool] ICP不収束時の2D相関探索フォールバックを有効化
+        rmse_thresh: 0.18 # [double] フォールバック発動RMSE閾値 [m]
+
+      max_valid_rmse: 0.35 # [double] 正常マッチングとみなす最大RMSE [m]
+      min_valid_inlier_ratio: 0.30 # [double] 正常マッチングとみなす最小インライア率

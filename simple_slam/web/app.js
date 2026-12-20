@@ -8,12 +8,11 @@
   //     サーバー連携ボタンも自動で上部バーに表示されます)
   // =========================================================================
   const VIEW_TABS = [
-    { id: "global", label: "3D Map",   pane: "pane-3d",     layout: "global" },
-    { id: "local",  label: "Local 3D", pane: "pane-3d",     layout: "local"  },
-    { id: "split",  label: "Split 3D", pane: "pane-3d",     layout: "split"  },
-    { id: "grid",   label: "2D Grid",  pane: "pane-grid",   layout: null     },
-    { id: "logs",   label: "Logs",     pane: "pane-logs",   layout: null     },
-    { id: "manage", label: "Manage",   pane: "pane-manage", layout: null     },
+    { id: "grid",   label: "2D Map",    pane: "pane-grid",   layout: null     },
+    { id: "global", label: "Point Map", pane: "pane-3d",     layout: "global" },
+    { id: "local",  label: "Local",     pane: "pane-3d",     layout: "local"  },
+    { id: "logs",   label: "Logs",      pane: "pane-logs",   layout: null     },
+    { id: "manage", label: "Manage",    pane: "pane-manage", layout: null     },
   ];
 
   // クライアント側の上部タブ型ボタン定義（独自ボタンを追加しやすい構造）
@@ -88,10 +87,10 @@
   };
 
   const state = {
-    activeTab: "global",
-    followMode: "lookat", // "off" | "lookat" | "topdown"
-    cameraMode: "orbit",  // "orbit" | "topdown"
-    pointSize: 2.5,
+    activeTab: "grid",
+    followMode: "topdown", // "off" | "lookat" | "topdown"
+    cameraMode: "topdown", // "orbit" | "topdown"
+    pointSize: 3.0,
     zMin: -1.0,
     zMax: 4.0,
     layers: {
@@ -113,6 +112,7 @@
     counts: { global: 0, local: 0, current: 0, path: 0 },
     clients: 1,
     pathData: null,
+    currentCloudData: null,
     gridMeta: null,
     logs: [],
     logFilterLevel: "ALL",
@@ -865,9 +865,14 @@
     }
 
     worldToCanvas(wx, wy) {
-      const gx = (wx - this.meta.originX) / this.meta.resolution;
-      const gy = this.meta.height - (wy - this.meta.originY) / this.meta.resolution;
-      return [this.offsetX + gx * this.scale, this.offsetY + gy * this.scale];
+      if (this.meta) {
+        const gx = (wx - this.meta.originX) / this.meta.resolution;
+        const gy = this.meta.height - (wy - this.meta.originY) / this.meta.resolution;
+        return [this.offsetX + gx * this.scale, this.offsetY + gy * this.scale];
+      }
+      // Fallback transform before /map OccupancyGrid arrives (40 px/m centered)
+      const ppm = 40.0 * Math.max(0.25, this.scale);
+      return [this.canvas.width * 0.5 + (wx - state.robotPos[0]) * ppm, this.canvas.height * 0.5 - (wy - state.robotPos[1]) * ppm];
     }
 
     render() {
@@ -877,15 +882,50 @@
       ctx.fillStyle = "#161b24";
       ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
 
-      if (!this.meta) return;
+      if (this.meta) {
+        ctx.save();
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(this.offscreen, this.offsetX, this.offsetY, this.meta.width * this.scale, this.meta.height * this.scale);
+        ctx.restore();
+      } else {
+        // Draw subtle 1m metric grid while waiting for /map
+        ctx.save();
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+        ctx.lineWidth = 1;
+        const cx0 = Math.floor(state.robotPos[0]) - 10;
+        const cy0 = Math.floor(state.robotPos[1]) - 10;
+        for (let x = cx0; x <= cx0 + 20; x++) {
+          const [px0, py0] = this.worldToCanvas(x, cy0);
+          const [px1, py1] = this.worldToCanvas(x, cy0 + 20);
+          ctx.beginPath();
+          ctx.moveTo(px0, py0);
+          ctx.lineTo(px1, py1);
+          ctx.stroke();
+        }
+        for (let y = cy0; y <= cy0 + 20; y++) {
+          const [px0, py0] = this.worldToCanvas(cx0, y);
+          const [px1, py1] = this.worldToCanvas(cx0 + 20, y);
+          ctx.beginPath();
+          ctx.moveTo(px0, py0);
+          ctx.lineTo(px1, py1);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
 
-      ctx.save();
-      ctx.imageSmoothingEnabled = false;
-      ctx.drawImage(this.offscreen, this.offsetX, this.offsetY, this.meta.width * this.scale, this.meta.height * this.scale);
-      ctx.restore();
+      // Overlay Current 2D LiDAR Scan Points
+      if (state.layers.current && state.currentCloudData && state.currentCloudData.length >= 3) {
+        ctx.fillStyle = "#38bdf8";
+        const ptSz = Math.max(2, Math.min(5, state.pointSize));
+        const half = ptSz * 0.5;
+        for (let i = 0; i < state.currentCloudData.length; i += 3) {
+          const [cx, cy] = this.worldToCanvas(state.currentCloudData[i], state.currentCloudData[i + 1]);
+          ctx.fillRect(cx - half, cy - half, ptSz, ptSz);
+        }
+      }
 
       // Overlay Optimized Path
-      if (state.pathData && state.pathData.length >= 6) {
+      if (state.layers.path && state.pathData && state.pathData.length >= 6) {
         ctx.beginPath();
         for (let i = 0; i < state.pathData.length; i += 3) {
           const [cx, cy] = this.worldToCanvas(state.pathData[i], state.pathData[i + 1]);
@@ -1052,6 +1092,11 @@
     if (tab.layout) {
       document.getElementById("viewport-grid").dataset.layout = tab.layout;
     }
+    const jskEl = document.getElementById("jsk-overlay");
+    const jskChecked = document.getElementById("layer-jsk").checked;
+    const isMapTab = tab.id === "grid" || tab.id === "global" || tab.id === "local";
+    jskEl.classList.toggle("hidden", !jskChecked || !isMapTab);
+
     if (tab.id === "logs") {
       document.getElementById("log-drawer").classList.remove("open");
       refreshClientButtons();
@@ -1398,6 +1443,7 @@
         break;
       case BIN_TYPE.CURRENT_CLOUD:
         state.counts.current = count;
+        state.currentCloudData = new Float32Array(floats);
         globalScene.uploadFloat32("current", floats, count);
         localScene.uploadFloat32("current", floats, count);
         break;
@@ -1517,6 +1563,7 @@
     state.tfSource = "waiting...";
     state.counts = { global: 0, local: 0, current: 0, path: 0 };
     state.pathData = null;
+    state.currentCloudData = null;
     state.gridMeta = null;
 
     globalScene.resetCamera([0, 0, 0]);
@@ -1661,7 +1708,8 @@
     if (matchedPrev) {
       sel.value = prev;
     } else {
-      const preferred = state.system.launchFiles.find((f) => f.name.includes("no_viewer"));
+      const preferred = state.system.launchFiles.find((f) => f.name === "simple_slam_2d.launch.py") ||
+                        state.system.launchFiles.find((f) => f.name.includes("2d") && !f.name.includes("web"));
       if (preferred) sel.value = preferred.name;
     }
   }
@@ -2416,7 +2464,7 @@
     if (matched) {
       sel.value = prev;
     } else {
-      const preferred = cfg.files.find((f) => f.rel_path === "3D/lio_odometry_param.yaml") || cfg.files[0];
+      const preferred = cfg.files.find((f) => f.rel_path === "2D/scan_matcher_param.yaml") || cfg.files[0];
       sel.value = preferred.rel_path;
     }
     requestConfigRead(sel.value);
@@ -2755,7 +2803,10 @@
   buildClientButtons();
   initJskPieContainer("jsk-overlay");
   initJskPieContainer("sysmon-pies");
-  // On small screens, hide control panel and collapse telemetry HUD by default to maximize 3D space
+  switchTab("grid");
+  document.getElementById("ctrl-follow").value = state.followMode;
+  document.getElementById("ctrl-camera").value = state.cameraMode;
+  // On small screens, hide control panel and collapse telemetry HUD by default
   if (window.innerWidth <= 800) {
     document.getElementById("controls-panel").classList.add("hidden");
     document.getElementById("hud-telemetry").classList.add("compact");

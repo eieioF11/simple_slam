@@ -4,9 +4,6 @@
 #include <memory>
 #include <string>
 
-#include <Eigen/Dense>
-
-#include <geometry_msgs/msg/pose.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -15,30 +12,39 @@
 #include <message_filters/sync_policies/exact_time.h>
 #include <message_filters/synchronizer.h>
 
-#include <pcl/point_cloud.h>
-#include <pcl/point_types.h>
-#include <pcl_conversions/pcl_conversions.h>
-
 #include "extension_node/extension_node.hpp"
 #include "simple_slam/core/loop_closure_core.hpp"
+#include "simple_slam/core/ros_cloud_utils.hpp"
 
 namespace simple_slam {
 
   class LoopClosure : public ext_rclcpp::ExtensionNode {
   public:
     LoopClosure(const rclcpp::NodeOptions& options = rclcpp::NodeOptions()) : ext_rclcpp::ExtensionNode("loop_closure", options) {
-      RCLCPP_INFO(this->get_logger(), "Starting Loop Closure Node...");
+      RCLCPP_INFO(this->get_logger(), "Starting Lightweight 2D Loop Closure Node...");
 
       loop_closure_config_t cfg;
-      cfg.search_radius               = param<double>("loop_closure.search_radius", 15.0);
-      cfg.skip_recent_frames          = param<int>("loop_closure.skip_recent_frames", 50);
-      cfg.fitness_score_thresh        = param<double>("loop_closure.fitness_score_thresh", 0.65);
-      cfg.voxel_size                  = param<double>("loop_closure.voxel_size", 0.3);
-      cfg.gicp_max_iterations         = param<int>("loop_closure.gicp.max_iterations", 50);
-      cfg.sgicp_num_threads           = param<int>("loop_closure.sgicp.num_threads", 4);
-      cfg.sgicp_correspondence_random = param<int>("loop_closure.sgicp.correspondence_randomness", 20);
-      cfg.sgicp_voxel_resolution      = param<double>("loop_closure.sgicp.voxel_resolution", 1.0);
-      cfg.sgicp_reg_type              = param<std::string>("loop_closure.sgicp.registration_type", "GICP");
+      cfg.search_radius        = param<double>("loop_closure.search_radius", 3.0);
+      cfg.skip_recent_frames   = param<int>("loop_closure.skip_recent_frames", 25);
+      cfg.min_loop_interval    = param<int>("loop_closure.min_loop_interval", 15);
+      cfg.fitness_score_thresh = param<double>("loop_closure.fitness_score_thresh", 0.15);
+      cfg.min_inlier_ratio     = param<double>("loop_closure.min_inlier_ratio", 0.45);
+      cfg.voxel_size           = param<double>("loop_closure.voxel_size", 0.05);
+
+      cfg.target_submap_radius = param<int>("loop_closure.target_submap_radius", 4);
+      cfg.source_submap_past   = param<int>("loop_closure.source_submap_past", 2);
+
+      cfg.enable_coarse_search = param<bool>("loop_closure.coarse.enable", true);
+      cfg.coarse_grid_res      = param<double>("loop_closure.coarse.grid_resolution", 0.10);
+      cfg.coarse_search_xy     = param<double>("loop_closure.coarse.search_xy", 1.5);
+      cfg.coarse_search_yaw    = param<double>("loop_closure.coarse.search_yaw", 0.60);
+      cfg.coarse_xy_step       = param<double>("loop_closure.coarse.xy_step", 0.15);
+      cfg.coarse_yaw_step      = param<double>("loop_closure.coarse.yaw_step", 0.087);
+      cfg.min_coarse_score     = param<double>("loop_closure.coarse.min_score", 0.30);
+
+      cfg.icp_max_iterations = param<int>("loop_closure.icp.max_iterations", 30);
+      cfg.fine_max_corr      = param<double>("loop_closure.icp.max_correspondence_distance", 0.60);
+      cfg.inlier_dist        = param<double>("loop_closure.inlier_dist", 0.25);
 
       fitness_score_thresh_ = cfg.fitness_score_thresh;
       core_                 = std::make_unique<LoopClosureCore>(cfg);
@@ -48,12 +54,12 @@ namespace simple_slam {
       odom_sub_.subscribe(this, "scan_matcher/keyframe_odom");
       cloud_sub_.subscribe(this, "scan_matcher/out_points");
 
-      sync_ = std::make_shared<message_filters::Synchronizer<SyncPolicy>>(SyncPolicy(50), odom_sub_, cloud_sub_);
+      sync_ = std::make_shared<message_filters::Synchronizer<SyncPolicy>>(SyncPolicy(30), odom_sub_, cloud_sub_);
       sync_->registerCallback(std::bind(&LoopClosure::syncCallback, this, std::placeholders::_1, std::placeholders::_2));
     }
 
   private:
-    double fitness_score_thresh_;
+    double fitness_score_thresh_ = 0.15;
     std::unique_ptr<LoopClosureCore> core_;
 
     using SyncPolicy = message_filters::sync_policies::ExactTime<nav_msgs::msg::Odometry, sensor_msgs::msg::PointCloud2>;
@@ -63,15 +69,6 @@ namespace simple_slam {
 
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr loop_constraint_pub_;
 
-    static Eigen::Matrix4d toEigenPose(const geometry_msgs::msg::Pose& p) {
-      Eigen::Matrix4d pose   = Eigen::Matrix4d::Identity();
-      pose.block<3, 3>(0, 0) = Eigen::Quaterniond(p.orientation.w, p.orientation.x, p.orientation.y, p.orientation.z).normalized().toRotationMatrix();
-      pose(0, 3)             = p.position.x;
-      pose(1, 3)             = p.position.y;
-      pose(2, 3)             = p.position.z;
-      return pose;
-    }
-
     void syncCallback(const nav_msgs::msg::Odometry::ConstSharedPtr& odom_msg, const sensor_msgs::msg::PointCloud2::ConstSharedPtr& cloud_msg) {
       int kf_id = -1;
       try {
@@ -80,24 +77,19 @@ namespace simple_slam {
         return;
       }
 
-      Eigen::Matrix4d current_pose = toEigenPose(odom_msg->pose.pose);
-
-      pcl::PointCloud<pcl::PointXYZ>::Ptr current_cloud(new pcl::PointCloud<pcl::PointXYZ>);
-      pcl::fromROSMsg(*cloud_msg, *current_cloud);
+      Pose2D current_pose        = poseMsgToPose2D(odom_msg->pose.pose);
+      PointCloud2D current_cloud = rosMsgToPointCloud2D(*cloud_msg);
 
       loop_closure_result_t res = core_->addKeyframeAndDetect(kf_id, current_pose, current_cloud);
 
       switch (res.status) {
         case LoopClosureStatus::REJECTED_SCORE:
-          RCLCPP_INFO(this->get_logger(), "Loop %d -> %d rejected: rmse=%.3f (thresh=%.3f), inlier=%.2f", res.current_id, res.target_id,
-                      res.inlier_rmse, fitness_score_thresh_, res.inlier_ratio);
-          break;
-        case LoopClosureStatus::REJECTED_Z:
-          RCLCPP_WARN(this->get_logger(), "Rejected Loop Closure: Large Z diff (%f m)", res.relative_pose(2, 3));
+          RCLCPP_DEBUG(this->get_logger(), "Loop %d -> %d rejected: rmse=%.3f (thresh=%.3f), inlier=%.2f, coarse=%.2f", res.current_id,
+                       res.target_id, res.inlier_rmse, fitness_score_thresh_, res.inlier_ratio, res.coarse_score);
           break;
         case LoopClosureStatus::DETECTED:
-          RCLCPP_INFO(this->get_logger(), "Loop Closure Detected! %d -> %d (rmse=%.3f, inlier=%.2f)", res.current_id, res.target_id, res.inlier_rmse,
-                      res.inlier_ratio);
+          RCLCPP_INFO(this->get_logger(), "2D Loop Closure Detected! %d -> %d (rmse=%.3f, inlier=%.2f)", res.current_id, res.target_id,
+                      res.inlier_rmse, res.inlier_ratio);
           publishLoopConstraint(res.target_id, res.current_id, res.relative_pose, odom_msg->header.stamp);
           break;
         case LoopClosureStatus::NONE:
@@ -106,23 +98,12 @@ namespace simple_slam {
       }
     }
 
-    void publishLoopConstraint(int target_id, int current_id, const Eigen::Matrix4d& relative_pose, const rclcpp::Time& stamp) {
+    void publishLoopConstraint(int target_id, int current_id, const Pose2D& relative_pose, const rclcpp::Time& stamp) {
       nav_msgs::msg::Odometry constraint_msg;
       constraint_msg.header.stamp    = stamp;
       constraint_msg.header.frame_id = std::to_string(target_id);
       constraint_msg.child_frame_id  = std::to_string(current_id);
-
-      constraint_msg.pose.pose.position.x = relative_pose(0, 3);
-      constraint_msg.pose.pose.position.y = relative_pose(1, 3);
-      constraint_msg.pose.pose.position.z = relative_pose(2, 3);
-
-      Eigen::Quaterniond q(relative_pose.block<3, 3>(0, 0));
-      q.normalize();
-      constraint_msg.pose.pose.orientation.x = q.x();
-      constraint_msg.pose.pose.orientation.y = q.y();
-      constraint_msg.pose.pose.orientation.z = q.z();
-      constraint_msg.pose.pose.orientation.w = q.w();
-
+      pose2DToPoseMsg(relative_pose, constraint_msg.pose.pose);
       loop_constraint_pub_->publish(constraint_msg);
     }
   };
