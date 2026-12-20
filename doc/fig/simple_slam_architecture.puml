@@ -1,0 +1,74 @@
+@startuml simple_slam_architecture
+title simple_slam - Overall Node Architecture
+skinparam componentStyle rectangle
+skinparam shadowing false
+left to right direction
+
+package "Sensors (Inputs)" {
+  queue "in_points\n(PointCloud2)" as in_pc
+  queue "in_scan\n(LaserScan, v1 2D)" as in_scan
+  queue "imu\n(Imu, v2)" as in_imu
+}
+
+package "simple_slam_container (component_container_mt / Intra-Process)" {
+  rectangle "Frontend (Select v2 or v1)" {
+    component "LioOdometry\n(v2: Tightly-Coupled LIO)\nLioCore" as lio
+    component "ScanMatcher\n(v1: ICP/NDT/GICP/SGICP)\nScanMatcherCore" as sm
+  }
+
+  component "LoopClosure\n(Coarse-to-Fine GICP)\nLoopClosureCore" as lc
+  component "PoseGraphOptimizer\n(GTSAM iSAM2)\nPoseGraphCore" as pgo
+  component "MapBuilder\n(3D PCD + 2D Bayes Grid)\nMapBuilderCore" as mb
+
+  rectangle "Viewers (Optional / Standalone)" {
+    component "IridescenceViewer\n(Desktop OpenGL/ImGui)" as iview
+    component "WebViewer\n(HTTP/WS + 3D WebGL +\nLaunch/Rosbag/SysMon)" as wview
+  }
+}
+
+package "TF Tree" {
+  queue "map -> odom\n(PoseGraphOptimizer, 20Hz)" as tf_mo
+  queue "odom -> base_link\n(LioOdometry)\nor map -> base_link (v1)" as tf_ob
+}
+
+package "Outputs / Storage" {
+  database "~/map/YYYYMMDD_HHMMSS/\nmap.pcd, map.pgm, map.yaml" as disk_map
+  database "~/rosbag/\n(WebViewer Rosbag)" as disk_bag
+  actor "Browser\n(PC / Smartphone)" as browser
+}
+
+in_pc --> lio
+in_imu --> lio
+in_pc --> sm
+in_scan --> sm
+in_imu ..> pgo : if use_imu=true
+
+lio --> lc : scan_matcher/keyframe_odom\nscan_matcher/out_points
+lio --> pgo : scan_matcher/keyframe_odom
+lio --> mb : scan_matcher/keyframe_odom\nscan_matcher/out_points
+lio --> iview : out_points, local_map
+lio --> wview : out_points, local_map
+lio --> tf_ob
+
+sm ..> lc : keyframe_odom, out_points
+sm ..> pgo : keyframe_odom
+sm ..> mb : keyframe_odom, out_points
+sm ..> iview : out_points, local_map
+sm ..> wview : out_points, local_map
+sm ..> tf_ob
+
+lc --> pgo : loop_closure/constraint
+pgo --> mb : optimized_path
+pgo --> iview : optimized_path
+pgo --> wview : optimized_path
+pgo --> tf_mo
+
+mb --> iview : map_builder/global_map\nmap (OccupancyGrid)
+mb --> wview : map_builder/global_map\nmap (OccupancyGrid)
+mb --> disk_map : save_map (Trigger)
+
+iview ..> mb : save_map service
+wview ..> mb : save_map service
+wview <--> browser : HTTP + WebSocket (0.0.0.0:8080)
+wview --> disk_bag : ros2 bag record
+@enduml

@@ -1,0 +1,66 @@
+@startuml scan_matcher_activity
+title ScanMatcherCore::processCloud() - Processing Flow
+skinparam shadowing false
+
+start
+
+:cloudCallback / scanCallback から\n(input_cloud, is_2d_mode) を受信;
+
+if (input_cloud が空?) then (Yes)
+  :success = false で返却;
+  stop
+endif
+
+partition "前処理" {
+  :VoxelGrid ダウンサンプリング (voxel_grid_size);
+  :RadiusOutlierRemoval 外れ値除去\n(ror_radius, ror_min_neighbors);
+  if (is_2d_mode == true?) then (2Dモード)
+    :各点に z = +0.1 / 0 / -0.1 を複製し\n擬似 3D 厚み付け;
+  endif
+}
+
+:mtx_ ロック;
+
+if (local_map_ が空?) then (初回フレーム)
+  :local_map_ = downsampled_cloud\n各姿勢を Identity で初期化;
+  :is_init = true, is_keyframe = true で返却;
+  stop
+endif
+
+partition "等速直線運動モデルによる初期推定" {
+  :velocity = previous_pose_.inverse() * current_pose_;
+  if (v_trans < stop_velocity_trans &&\nv_rot < stop_velocity_rot ?) then (停止判定)
+    :velocity = Identity;
+  endif
+  if (is_2d_mode == true?) then (Yes)
+    :velocity の Z=0, Yaw のみに拘束;
+  endif
+  :initial_guess = current_pose_ * velocity;
+}
+
+partition "スキャンマッチング (scanMatching)" {
+  :cfg_.type に応じて位置合わせ実行\n(0: ICP / 1: NDT / 2: GICP / 3: SMALL_GICP);
+  if (収束した?) then (No)
+    :current_pose_ = previous_pose_\nsuccess = false で返却;
+    stop
+  endif
+}
+
+if (is_2d_mode == true?) then (Yes)
+  :推定姿勢の Z=0, Roll/Pitch=0 にクリッピング\n点群を再度 transformPointCloud;
+endif
+
+:previous_pose_ = current_pose_\ncurrent_pose_ = tmat;
+
+partition "キーフレーム & ローカルマップ更新" {
+  :delta_pose = last_keyframe_pose_.inverse() * current_pose_;
+  if (delta_trans > kf_min_trans ||\ndelta_rot > kf_min_rot ?) then (キーフレーム更新)
+    :recent_keyframes_ に追加 (最大 local_map_window_size);
+    :全 recent_keyframes_ を結合 -> VoxelGrid 適用 -> local_map_;
+    :last_keyframe_pose_ = current_pose_, is_keyframe = true;
+  endif
+}
+
+:scan_matcher_result_t を返却 -> TF / 点群 / KF Odom 配信;
+stop
+@enduml

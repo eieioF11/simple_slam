@@ -1,0 +1,55 @@
+@startuml scan_matcher_dataflow
+title ScanMatcher (v1) - Data Flow
+skinparam componentStyle rectangle
+skinparam shadowing false
+left to right direction
+
+package "ROS 2 Inputs" {
+  queue "in_points\n(PointCloud2, 3D)" as in_pc
+  queue "in_scan\n(LaserScan, 2D)" as in_scan
+}
+
+package "ScanMatcher (ROS 2 Component)" {
+  component "cloudCallback()\n(is_2d_mode=false)" as cb_pc
+  component "scanCallback()\nLaserProjection\n(is_2d_mode=true)" as cb_scan
+  component "publishTf()\npublishKeyframeOdom()" as pub_out
+  component "Wall Timer\n(storage_map.publish_rate)" as timer_map
+}
+
+package "ScanMatcherCore (ROS-Independent Core)" {
+  component "Preprocess\nVoxelGrid +\nRadiusOutlierRemoval +\n2D Fake-3D Thickness" as prep
+  component "Initial Guess\nConstant Velocity Model\n+ Stop Threshold\n+ 2D Constraint" as guess
+  component "scanMatching()\nICP / NDT / GICP /\nsmall_gicp (VGICP/GICP)" as match
+  database "State & Local Map (mtx_)\ncurrent_pose_, previous_pose_\nlast_keyframe_pose_\nrecent_keyframes_ -> local_map_" as state_db
+  component "getLocalMap()" as get_map
+}
+
+package "ROS 2 Outputs" {
+  queue "TF\nmap -> base_link" as out_tf
+  queue "scan_matcher/out_points\n(PointCloud2)" as out_pc
+  queue "scan_matcher/keyframe_odom\n(Odometry)" as out_kf
+  queue "scan_matcher/local_map\n(PointCloud2)" as out_lmap
+}
+
+in_pc --> cb_pc
+in_scan --> cb_scan
+
+cb_pc --> prep : PointCloudXYZ, false
+cb_scan --> prep : PointCloudXYZ, true
+
+prep --> match : downsampled_cloud
+state_db --> guess : previous_pose_, current_pose_
+guess --> match : initial_guess
+state_db --> match : target (local_map_)
+
+match --> state_db : update pose &\nkeyframe local_map_
+match --> pub_out : scan_matcher_result_t
+
+pub_out --> out_tf
+pub_out --> out_pc
+pub_out --> out_kf : if is_keyframe
+
+timer_map --> get_map
+state_db --> get_map
+get_map --> out_lmap
+@enduml

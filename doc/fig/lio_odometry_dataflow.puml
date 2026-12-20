@@ -1,0 +1,87 @@
+@startuml lio_odometry_dataflow
+title LIO Odometry - Data Flow
+skinparam componentStyle rectangle
+skinparam shadowing false
+left to right direction
+
+package "ROS 2 Inputs" {
+  queue "imu\n(sensor_msgs/Imu)" as topic_imu
+  queue "in_points\n(sensor_msgs/PointCloud2)" as topic_pc
+}
+
+package "LioOdometry (ROS 2 Component)" {
+  component "imuCallback()" as cb_imu
+  component "cloudCallback()\n+ parsePointCloud()\n(range filter & rel_time)" as cb_pc
+  component "publishOutputs()" as pub_out
+  component "Wall Timer\n(local_map publish_rate)" as timer_map
+}
+
+package "LioCore (ROS-Independent Core)" {
+  database "imu_buffer_\n(deque<imu_data_t>, max 2000)\n(data_mtx_)" as buf_imu
+  database "scan_buffer_\n(deque<buffered_scan_t>, max 5)\n(data_mtx_)" as buf_scan
+
+  component "process()\nSync & Dispatch\n(proc_mtx_)" as proc
+  component "initialize()\nGravity Alignment &\nInitial Bias" as init_fn
+  component "IMU Preintegration\n(PreintegratedCombinedMeasurements)" as preint
+  component "deskewAndDownsample()\nGyro SLERP + VoxelGrid" as deskew
+  component "toSmallGicpCloud()\nCov Estimation (OMP)\n(VGICP only)" as to_sg
+  component "GTSAM Factor Graph\n+ Levenberg-Marquardt\n(Prior + CombinedImu +\nVGICP / PointToPlane)" as opt
+
+  database "State\nprev_state_ (NavState)\nprev_bias_ (ConstantBias)\nlast_keyframe_pose_" as state_db
+
+  rectangle "Local Map Storage (map_mtx_)" {
+    database "VGICP Mode\nvoxelmap_\n(GaussianVoxelMap + LRU)" as vmap
+    database "PointToPlane Mode\nrecent_keyframes_\n-> local_map_ + kdtree_" as lmap
+  }
+
+  component "getLocalMap()" as get_map
+}
+
+package "ROS 2 Outputs" {
+  queue "TF\nodom -> base_link" as out_tf
+  queue "scan_matcher/out_points\n(PointCloud2: world_cloud)" as out_pc
+  queue "scan_matcher/keyframe_odom\n(Odometry: KF pose + valid cov)" as out_kf
+  queue "scan_matcher/local_map\n(PointCloud2)" as out_lmap
+}
+
+topic_imu --> cb_imu
+topic_pc --> cb_pc
+
+cb_imu --> buf_imu : pushImu()\n(acc/gyro scale)
+cb_pc --> buf_scan : pushScan()\n(stamp, start/end, pts)
+
+cb_imu ..> proc : trigger process()
+cb_pc ..> proc : trigger process()
+
+buf_imu --> proc : imus_for_preint,\nscan_imus
+buf_scan --> proc : buffered_scan_t
+
+proc --> init_fn : !initialized_
+proc --> preint : initialized_
+proc --> deskew : raw_pts + scan_imus
+
+init_fn --> state_db : init_pose, init_bias
+init_fn --> vmap : updateVoxelMap()
+init_fn --> lmap : updateLocalMap()
+
+preint --> opt : CombinedImuFactor &\npredicted NavState
+deskew --> to_sg : VGICP mode
+deskew --> opt : PointToPlane mode\n(scan_cloud)
+to_sg --> opt : scan_sg (pts + cov)
+
+vmap <--> opt : nearest_neighbor_search /\nupdateVoxelMap()
+lmap <--> opt : findNearestPlane (5-NN PCA) /\nupdateLocalMap()
+state_db <--> opt : X(0),V(0),B(0) -> X(1),V(1),B(1)
+
+init_fn --> pub_out : lio_output_t
+opt --> pub_out : lio_output_t
+
+pub_out --> out_tf
+pub_out --> out_pc
+pub_out --> out_kf : if is_keyframe
+
+timer_map --> get_map
+vmap --> get_map
+lmap --> get_map
+get_map --> out_lmap
+@enduml

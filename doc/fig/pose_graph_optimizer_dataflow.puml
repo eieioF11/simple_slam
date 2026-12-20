@@ -1,0 +1,54 @@
+@startuml pose_graph_optimizer_dataflow
+title PoseGraphOptimizer - Data Flow
+skinparam componentStyle rectangle
+skinparam shadowing false
+left to right direction
+
+package "ROS 2 Inputs" {
+  queue "scan_matcher/keyframe_odom\n(nav_msgs/Odometry)" as in_odom
+  queue "loop_closure/constraint\n(nav_msgs/Odometry)" as in_loop
+  queue "imu\n(sensor_msgs/Imu, if use_imu=true)" as in_imu
+}
+
+package "PoseGraphOptimizer (ROS 2 Component)" {
+  component "odomCallback()\n(kf_id, pose, is_odom_valid)" as cb_odom
+  component "loopClosureCallback()\n(target_id, current_id, rel_pose)" as cb_loop
+  component "imuCallback()" as cb_imu
+  component "publishOptimizedPath()" as pub_path
+  component "tf_timer_ (50ms / 20Hz)\npublishMapToOdomTf()" as timer_tf
+}
+
+package "PoseGraphCore (ROS-Independent Core)" {
+  database "imu_buffer_\n(deque<pose_graph_imu_data_t>)" as buf_imu
+  component "addOdometry()\nPrior / Between / ImuFactor" as add_odom
+  component "addLoopClosure()\nLoop BetweenFactor" as add_loop
+  component "GTSAM iSAM2\nupdateIsam2Locked()\n(isam2_update_num times)" as isam2
+  database "Graph State (mtx_)\ncurrent_estimate_ (X, V, B)\nlast_pose_, map_to_odom_transform_" as state
+  component "getMapToOdom()" as get_tf
+}
+
+package "ROS 2 Outputs" {
+  queue "optimized_path\n(nav_msgs/Path)" as out_path
+  queue "TF\nmap -> odom" as out_tf
+}
+
+in_odom --> cb_odom
+in_loop --> cb_loop
+in_imu --> cb_imu
+
+cb_imu --> buf_imu : pushImu()\n(acc/gyro scale)
+cb_odom --> add_odom
+cb_loop --> add_loop
+
+buf_imu --> add_odom : IMU integration\n(if use_imu=true)
+add_odom --> isam2
+add_loop --> isam2
+isam2 <--> state
+
+isam2 --> pub_path : pose_graph_result_t\n(optimized_poses)
+pub_path --> out_path
+
+timer_tf --> get_tf
+state --> get_tf
+get_tf --> out_tf
+@enduml

@@ -1,0 +1,96 @@
+@startuml lio_odometry_activity
+title LioCore::process() - Processing Flow
+skinparam shadowing false
+
+start
+
+:imuCallback / cloudCallback から\nprocess() を呼び出し;
+
+if (proc_mtx_.try_to_lock() 成功?) then (No)
+  :空の outputs を返却;
+  stop
+else (Yes)
+endif
+
+while (ループ: 処理可能なスキャンあり?)
+  :data_mtx_ ロック;
+  if (scan_buffer_ 空 || imu_buffer_ 空 ||\nimu_buffer_.back().timestamp < scan.end_time) then (Yes)
+    :ループ終了 (データ待ち);
+    break
+  endif
+
+  if (!initialized_) then (初回初期化)
+    if (imu_buffer_.size() < init_imu_samples) then (Yes)
+      :IMU蓄積待ち -> ループ終了;
+      break
+    endif
+    :scan_buffer_ から先頭スキャン取得;
+    partition "initialize(scan)" {
+      :先頭 init_imu_samples 件の IMU 平均から\nRoll / Pitch と初期加速度・ジャイロバイアス算出;
+      :prev_state_, prev_bias_, last_keyframe_pose_ 設定\nimu_preintegrated_ リセット;
+      :scan.end_time までの IMU を消費;
+      :deskewAndDownsample() -> init_pose でワールド変換;
+      if (factor_type == VGICP?) then (VGICP)
+        :toSmallGicpCloud() -> updateVoxelMap();
+      else (POINT_TO_PLANE)
+        :updateLocalMap() (VoxelGrid + KdTree構築);
+      endif
+      :initialized_ = true, frame_count_ = 1;
+    }
+    :lio_output_t (is_init=true, is_keyframe=true) を追加;
+  else (通常フレーム処理: processScan)
+    :scan_buffer_ からスキャン取得\nimus_for_preint と scan_imus を切り出し;
+    partition "1. IMU Preintegration & Deskew" {
+      :imus_for_preint (+ 末尾 last_imu_) を\nimu_preintegrated_ へ積分;
+      :deskewAndDownsample()\n- ジャイロ積分で回転軌跡生成\n- 点ごとの時刻で SLERP 歪み補正\n- VoxelGrid ダウンサンプリング;
+      :max_correspondences 個に均等間引き (opt_indices);
+      if (factor_type == VGICP?) then (Yes)
+        :toSmallGicpCloud()\n(OpenMP で共分散推定);
+      endif
+      :初期予測 cur_state = imu_preintegrated_->predict();
+    }
+
+    partition "2. 密結合最適化 (opt_outer_iterations 回)" {
+      repeat
+        :NonlinearFactorGraph 構築\n- PriorFactor: X(0), V(0), B(0);
+        if (imu_dt > 1e-4?) then (Yes)
+          :CombinedImuFactor(X0,V0,X1,V1,B0,B1) 追加;
+        else (No)
+          :弱制約 BetweenFactor (フォールバック) 追加;
+        endif
+
+        if (factor_type == VGICP?) then (VGICP)
+          :voxelmap_->nearest_neighbor_search (OpenMP)\n-> VGICPFactor(X1) + Huber(1.0) 追加;
+        else (POINT_TO_PLANE)
+          :findNearestPlane (KdTree 5-NN PCA, OpenMP)\n-> PointToPlaneFactor(X1) + Huber(0.1) 追加;
+        endif
+
+        :LevenbergMarquardtOptimizer (maxIter=4) で最適化\ncur_state, cur_bias を更新;
+      repeat while (反復継続 && delta >= 1e-3?)
+    }
+
+    partition "3. 状態・ローカルマップ更新" {
+      :prev_state_ = cur_state, prev_bias_ = cur_bias\nimu_preintegrated_->resetIntegrationAndSetBias();
+      :match_success = (valid_corresp_count >= 20);
+      :scan_cloud を cur_state.pose() でワールド変換 -> aligned_cloud;
+      :kf_delta からキーフレーム判定 (kf_min_trans / kf_min_rot);
+
+      if (frame_count_ <= 5 || (is_keyframe && match_success)) then (マップ更新)
+        if (factor_type == VGICP?) then (VGICP)
+          :updateVoxelMap(scan_sg, cur_state.pose());
+        else (POINT_TO_PLANE)
+          :updateLocalMap(aligned_cloud)\n(recent_keyframes_ 窓更新 + VoxelGrid + KdTree);
+        endif
+      endif
+      if (is_keyframe) then (Yes)
+        :last_keyframe_pose_ = cur_state.pose();
+      endif
+    }
+
+    :lio_output_t を outputs に追加;
+  endif
+endwhile
+
+:outputs を返却 -> LioOdometry::handleOutputs() で配信;
+stop
+@enduml

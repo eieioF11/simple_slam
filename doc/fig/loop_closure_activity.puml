@@ -1,0 +1,58 @@
+@startuml loop_closure_activity
+title LoopClosureCore::addKeyframeAndDetect() - Processing Flow
+skinparam shadowing false
+
+start
+
+:syncCallback() から\n(kf_id, pose, cloud) を受信;
+
+:VoxelGrid で cloud をダウンサンプリング (voxel_size);
+:mtx_ ロック -> keyframes_ に追加;
+
+if (keyframes_.size() < skip_recent_frames + 1 ?) then (Yes)
+  :status = NONE で返却;
+  stop
+endif
+
+:直近 skip_recent_frames 件を除いた過去キーフレームから\n2D距離 (XY) が search_radius 未満の最近傍候補を探索;
+
+if (候補 target_id が見つからない?) then (Yes)
+  :status = NONE で返却;
+  stop
+endif
+
+if (前回ループから min_loop_interval (20) 未満?) then (Yes)
+  :status = NONE で返却;
+  stop
+endif
+
+partition "サブマップ構築" {
+  :Target サブマップ: target_idx 前後 target_submap_radius (5) KF を結合\n-> target_pose.inverse() でターゲットローカル座標系へ変換;
+  :Source サブマップ: cur_idx から過去 source_submap_past (2) KF を結合\n-> current_pose.inverse() で現在ローカル座標系へ変換;
+}
+
+partition "Coarse-to-Fine small_gicp 位置合わせ" {
+  :初期推定 initial_guess:\n並進 = 0, 回転 = R_target^T * R_current;
+  :Coarse GICP (max_corr_dist = search_radius);
+  :Fine GICP (max_corr_dist = fine_max_corr_dist = 2.0m,\n初期値 = Coarse 結果) -> relative_pose;
+}
+
+partition "整合性検証 (KdTreeFLANN)" {
+  :aligned_cloud の各点から target_cloud の最近傍距離を探索;
+  :dist < inlier_dist_thresh (1.0m) の点から\ninlier_ratio と inlier_rmse を算出;
+
+  if (inlier_ratio < min_inlier_ratio (0.30) ||\ninlier_rmse > fitness_score_thresh ?) then (棄却)
+    :status = REJECTED_SCORE で返却;
+    stop
+  endif
+
+  if (|relative_pose.z| > max_z_diff (3.0m) ?) then (棄却)
+    :status = REJECTED_Z で返却;
+    stop
+  endif
+}
+
+:last_matched_current_id_ = current_kf.id;
+:status = DETECTED -> loop_closure/constraint を配信;
+stop
+@enduml

@@ -1,0 +1,56 @@
+@startuml map_builder_activity
+title MapBuilderCore - Processing Flow
+skinparam shadowing false
+
+start
+
+if (イベント種別?) then (addKeyframe)
+  :VoxelGrid で cloud をダウンサンプリング\n(global_voxel_size);
+  :mtx_ ロック\nkeyframe_raw_poses_[kf_id] = raw_pose\nkeyframe_clouds_[kf_id] = downsampled_cloud;
+
+elseif (buildMap) then (optimized_path 受信)
+  :mtx_ ロック;
+  if (keyframe_clouds_ 空 || optimized_poses 空?) then (Yes)
+    :updated = false で返却;
+    stop
+  endif
+
+  partition "1. 3D グローバルマップ再構築" {
+    while (各 (id, opt_pose) について)
+      if (keyframe_clouds_ に id あり?) then (Yes)
+        :補正変換を計算\ncorrection = opt_pose * raw_pose^-1;
+        :点群を補正変換 -> transformed_clouds & global_cloud へ結合;
+        :frame_origins に opt_pose の並進位置を記録;
+      endif
+    endwhile
+    :global_cloud 全体に VoxelGrid 適用 -> latest_global_cloud_;
+  }
+
+  partition "2. 2D 占有格子地図生成 (ベイズレイキャスティング)" {
+    :z_min_filter <= pt.z <= z_max_filter の点群から\nXY バウンディングボックス (+ grid_padding) とサイズ算出;
+    :log_odds_map を 0.0 で初期化;
+    while (各フレームと有効点について)
+      :origin -> pt を Bresenham 線分でセル列挙;
+      :通過セルに l_free を加算 (下限 l_min);
+      :終端セルに l_occ を加算 (上限 l_max);
+    endwhile
+    :各セルの対数オッズ l を確率 p = 1/(1+exp(-l)) へ変換\n(|l| < 1e-5 は未知 -1、それ以外は 0..100);
+    :latest_grid_map_ 更新;
+  }
+
+  :global_map と map (OccupancyGrid) を配信;
+
+else (saveMaps)
+  :mtx_ ロック;
+  :保存先 ~/map/YYYYMMDD_HHMMSS/ を作成;
+  if (latest_global_cloud_ 非空?) then (Yes)
+    :pcl::io::savePCDFileBinary() で map.pcd 保存;
+  endif
+  if (latest_grid_map_ 非空?) then (Yes)
+    :P5 バイナリ形式で map.pgm 書き出し\nNav2 互換の map.yaml 書き出し;
+  endif
+  :map_save_result_t を返却;
+endif
+
+stop
+@enduml

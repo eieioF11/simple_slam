@@ -1,0 +1,56 @@
+@startuml pose_graph_optimizer_activity
+title PoseGraphCore - Processing Flow
+skinparam shadowing false
+
+start
+
+if (イベント種別?) then (addOdometry)
+  :mtx_ ロック\ncurrent_odom_noise 選択\n(valid: odom_noise_ / invalid: invalid_odom_noise_);
+
+  if (last_kf_id_ == -1 ?) then (初回ノード)
+    if (use_imu == true?) then (Yes)
+      :imu_buffer_ の先頭 init_imu_samples 件から\n重力方向 Roll / Pitch を推定して姿勢補正;
+      :timestamp 以前の IMU を消費;
+    endif
+    :PriorFactor<Pose3>(X(kf_id)) を追加;
+    if (use_imu == true?) then (Yes)
+      :PriorFactor(V, B) と初期推定を追加\nimu_preintegrated_ リセット;
+    endif
+  else (2回目以降)
+    if (use_imu == true?) then (Yes)
+      :timestamp までの IMU を imu_preintegrated_ へ積分\n(gap > imu_gap_thresh は fallback_dt に制限);
+    endif
+    :relative_pose = last_pose_.between(current_pose);
+    :BetweenFactor<Pose3>(X(last), X(kf), relative_pose, noise) 追加;
+    if (imu_valid == true?) then (IMU有効)
+      :ImuFactor + Bias BetweenFactor 追加\nNavState::predict で初期推定を挿入;
+    else (LiDARのみ / IMU無効)
+      :optimized_prev_pose * relative_pose を初期推定に挿入;
+      if (use_imu == true?) then (Yes)
+        :ゼロ速度・バイアス BetweenFactor をフォールバック追加;
+      endif
+    endif
+  endif
+
+  :last_kf_id_ = kf_id, last_pose_ = current_pose;
+  :updateIsam2Locked()\n(isam2_->update() を isam2_update_num 回追加反復);
+  if (use_imu == true?) then (Yes)
+    :prev_velocity_, prev_bias_ 更新\nimu_preintegrated_ リセット;
+  endif
+  :map_to_odom_transform_ = X_opt(kf) * current_pose.inverse();
+  :collectOptimizedPosesLocked() -> optimized_path 配信;
+
+else (addLoopClosure)
+  :mtx_ ロック;
+  if (target_id >= current_id || ノード未登録?) then (Yes)
+    :無視 (ignored_missing_node) して返却;
+    stop
+  endif
+  :BetweenFactor<Pose3>(X(target_id), X(current_id), rel_pose, loop_noise_) 追加;
+  :updateIsam2Locked() で全キーフレーム姿勢を再最適化;
+  :map_to_odom_transform_ = X_opt(last_kf) * last_pose_.inverse();
+  :collectOptimizedPosesLocked() -> optimized_path 配信;
+endif
+
+stop
+@enduml

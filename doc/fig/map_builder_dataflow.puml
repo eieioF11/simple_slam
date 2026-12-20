@@ -1,0 +1,55 @@
+@startuml map_builder_dataflow
+title MapBuilder - Data Flow
+skinparam componentStyle rectangle
+skinparam shadowing false
+left to right direction
+
+package "ROS 2 Inputs" {
+  queue "scan_matcher/keyframe_odom\n(nav_msgs/Odometry)" as in_odom
+  queue "scan_matcher/out_points\n(sensor_msgs/PointCloud2)" as in_pc
+  queue "optimized_path\n(nav_msgs/Path)" as in_path
+  queue "save_map\n(std_srvs/Trigger)" as srv_save
+}
+
+package "MapBuilder (ROS 2 Component)" {
+  component "ExactTime Synchronizer\n(queue=10)\nkeyframeCallback()" as cb_kf
+  component "pathCallback()" as cb_path
+  component "saveMapService()" as cb_save
+}
+
+package "MapBuilderCore (ROS-Independent Core)" {
+  component "addKeyframe()\nVoxelGrid (global_voxel_size)" as add_kf
+  database "Keyframe Store (mtx_)\nkeyframe_clouds_[id]\nkeyframe_raw_poses_[id]" as kf_db
+  component "buildMap()\nCorrection Transform\nT_opt * T_raw^-1\n+ Global VoxelGrid" as build_3d
+  component "build2DGridMapWithBayes()\nZ-filter + Bresenham Raycast\nLog-Odds Update" as build_2d
+  database "Latest Maps (mtx_)\nlatest_global_cloud_\nlatest_grid_map_" as map_db
+  component "saveMaps()\nPCD Binary + PGM + YAML" as save_fn
+}
+
+package "ROS 2 / File Outputs" {
+  queue "map_builder/global_map\n(PointCloud2, transient_local)" as out_3d
+  queue "map\n(OccupancyGrid, transient_local)" as out_2d
+  database "~/map/YYYYMMDD_HHMMSS/\nmap.pcd, map.pgm, map.yaml" as out_files
+}
+
+in_odom --> cb_kf
+in_pc --> cb_kf
+in_path --> cb_path
+srv_save --> cb_save
+
+cb_kf --> add_kf : kf_id, raw_pose, cloud
+add_kf --> kf_db
+
+cb_path --> build_3d : optimized_poses
+kf_db --> build_3d
+build_3d --> build_2d : transformed_clouds,\nframe_origins
+build_3d --> map_db : latest_global_cloud_
+build_2d --> map_db : latest_grid_map_
+
+build_3d --> out_3d
+build_2d --> out_2d
+
+cb_save --> save_fn
+map_db --> save_fn
+save_fn --> out_files
+@enduml

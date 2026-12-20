@@ -1,0 +1,50 @@
+@startuml simple_slam_sequence
+title simple_slam - End-to-End Processing Sequence
+skinparam shadowing false
+
+participant "LiDAR / IMU" as SENSOR
+participant "Frontend\n(LioOdometry / ScanMatcher)" as FE
+participant "LoopClosure" as LC
+participant "PoseGraphOptimizer\n(iSAM2)" as PGO
+participant "MapBuilder" as MB
+participant "Viewer\n(Web / Iridescence)" as VIEW
+
+SENSOR -> FE : in_points / in_scan / imu
+FE -> VIEW : TF (odom -> base_link)\nscan_matcher/out_points
+
+opt Keyframe triggered (trans > min_trans or rot > min_rot)
+  FE -> LC : scan_matcher/keyframe_odom\n+ scan_matcher/out_points (ExactTime)
+  FE -> PGO : scan_matcher/keyframe_odom
+  FE -> MB : scan_matcher/keyframe_odom\n+ scan_matcher/out_points (ExactTime)
+
+  activate PGO
+  PGO -> PGO : Add Odometry BetweenFactor\nUpdate iSAM2
+  PGO -> VIEW : TF (map -> odom)
+  PGO -> MB : optimized_path
+  PGO -> VIEW : optimized_path
+  deactivate PGO
+
+  activate MB
+  MB -> MB : Transform keyframe clouds\nVoxelGrid -> global_map\nBayes raycast -> 2D grid
+  MB -> VIEW : map_builder/global_map\nmap (OccupancyGrid)
+  deactivate MB
+
+  activate LC
+  LC -> LC : Radius search (2D)\nCoarse-to-Fine GICP\nRMSE & Inlier check
+  opt Loop Detected
+    LC -> PGO : loop_closure/constraint
+    activate PGO
+    PGO -> PGO : Add Loop BetweenFactor\nRe-optimize iSAM2
+    PGO -> MB : optimized_path (corrected)
+    PGO -> VIEW : optimized_path & TF (map -> odom)
+    deactivate PGO
+    MB -> VIEW : Rebuilt global_map & 2D map
+  end
+  deactivate LC
+end
+
+opt User clicks Save Map
+  VIEW -> MB : service call /save_map (Trigger)
+  MB --> VIEW : saved map.pcd, map.pgm, map.yaml
+end
+@enduml
