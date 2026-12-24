@@ -1,0 +1,41 @@
+@startuml loop_closure_dataflow
+title LoopClosure - Data Flow
+skinparam componentStyle rectangle
+skinparam shadowing false
+left to right direction
+
+package "ROS 2 Inputs" {
+  queue "scan_matcher/keyframe_odom\n(nav_msgs/Odometry)" as in_odom
+  queue "scan_matcher/out_points\n(sensor_msgs/PointCloud2)" as in_pc
+}
+
+package "LoopClosure (ROS 2 Component)" {
+  component "ExactTime Synchronizer\n(queue=50)\nsyncCallback()" as sync
+  component "publishLoopConstraint()" as pub_lc
+}
+
+package "LoopClosureCore (ROS-Independent Core)" {
+  component "VoxelGrid Filter\n(voxel_size)" as vg
+  database "keyframes_\n(vector<loop_keyframe_t>)\nlast_matched_current_id_\n(mtx_)" as kf_db
+  component "2D Radius Candidate Search\n(search_radius,\nskip_recent_frames)" as search
+  component "Submap Builder\nTarget (+/-5 KF)\nSource (past 2 KF)\n-> Local Frames" as submap
+  component "Coarse-to-Fine Registration\nsmall_gicp GICP\n(coarse: search_radius\n-> fine: 2.0m)" as reg
+  component "Inlier Verification\nKdTreeFLANN\n(inlier_ratio >= 0.30,\nrmse <= thresh, |dz| <= 3.0m)" as verify
+}
+
+package "ROS 2 Outputs" {
+  queue "loop_closure/constraint\n(nav_msgs/Odometry:\nframe_id=target_id,\nchild_frame_id=current_id)" as out_lc
+}
+
+in_odom --> sync
+in_pc --> sync
+sync --> vg : kf_id, pose, cloud
+vg --> kf_db : push_back(downsampled)
+kf_db --> search
+search --> submap : loop_candidate_id
+kf_db --> submap : neighboring KFs
+submap --> reg : target_cloud, source_cloud,\ninitial_guess (rot only)
+reg --> verify : aligned_cloud, relative_pose
+verify --> pub_lc : DETECTED\n(loop_closure_result_t)
+pub_lc --> out_lc
+@enduml

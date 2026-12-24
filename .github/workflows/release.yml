@@ -1,0 +1,83 @@
+name: Release .deb
+
+on: push
+
+jobs:
+  build:
+    name: Build .deb (${{ matrix.distro.name }} / ${{ matrix.target.arch }})
+    runs-on: ${{ matrix.target.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        distro:
+          - name: humble
+            ubuntu: ubuntu2204
+            common_tools_ref: main
+          - name: jazzy
+            ubuntu: ubuntu2404
+            common_tools_ref: jazzy
+        target:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          path: ws/simple_slam
+
+      - uses: actions/checkout@v4
+        with:
+          repository: eieioF11/ros2_common_tools
+          ref: ${{ matrix.distro.common_tools_ref }}
+          submodules: recursive
+          path: ws/ros2_common_tools
+
+      - id: build
+        uses: eieioF11/deb-build@github-actions
+        with:
+          distro: ${{ matrix.distro.name }}
+          source_dir: ws
+          apt_repos: |
+            deb https://koide3.github.io/ppa/${{ matrix.distro.ubuntu }} ./ | https://koide3.github.io/ppa/${{ matrix.distro.ubuntu }}/KEY.gpg
+          extra_apt_packages: >-
+            libiridescence-dev
+            libgtsam-notbb-dev
+            libmetis-dev
+            libboost-all-dev
+            libeigen3-dev
+            libomp-dev
+            libspdlog-dev
+            libfmt-dev
+            libglm-dev
+            libglfw3-dev
+            libpng-dev
+            libjpeg-dev
+            libtbb-dev
+            libpcl-dev
+          skip_tests: true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.distro.name }}-${{ matrix.target.arch }}
+          path: ${{ steps.build.outputs.archives }}/*.deb
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: deb-*
+          path: archives
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: archives/*.deb

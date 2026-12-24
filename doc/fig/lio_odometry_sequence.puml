@@ -1,0 +1,64 @@
+@startuml lio_odometry_sequence
+title LioOdometry & LioCore - Execution Sequence
+skinparam shadowing false
+
+participant "IMU Topic\n(/imu)" as IMU
+participant "LiDAR Topic\n(/in_points)" as LIDAR
+participant "LioOdometry\n(ROS 2 Node)" as NODE
+participant "LioCore" as CORE
+participant "GTSAM\n(LM Optimizer)" as GTSAM
+participant "Local Map\n(VoxelMap / KdTree)" as MAP
+participant "ROS 2 Outputs\n(TF / Topics)" as OUT
+
+IMU -> NODE : imuCallback(msg)
+activate NODE
+NODE -> CORE : pushImu(imu)
+NODE -> CORE : process()
+deactivate NODE
+
+LIDAR -> NODE : cloudCallback(msg)
+activate NODE
+NODE -> NODE : parsePointCloud()\n(min/max range filter,\nrel_time & scan_duration)
+NODE -> CORE : pushScan(msg_time, start, end, raw_pts)
+NODE -> CORE : process()
+activate CORE
+
+alt imu_buffer_.back().timestamp >= scan.end_time
+  alt !initialized_
+    CORE -> CORE : initialize(scan)\n(gravity alignment & bias init)
+    CORE -> MAP : updateVoxelMap() / updateLocalMap()
+  else initialized_
+    CORE -> CORE : IMU Preintegration\ndeskewAndDownsample()
+    loop opt_outer_iterations (until delta < 1e-3)
+      CORE -> MAP : nearest_neighbor_search / findNearestPlane (OpenMP)
+      MAP --> CORE : correspondences
+      CORE -> GTSAM : optimize(Prior + CombinedImu +\nVGICP / PointToPlane)
+      GTSAM --> CORE : updated X(1), V(1), B(1)
+    end
+    opt frame_count <= 5 or (is_keyframe && match_success)
+      CORE -> MAP : updateVoxelMap() / updateLocalMap()
+    end
+  end
+  CORE --> NODE : vector<lio_output_t>
+  deactivate CORE
+
+  loop each output
+    NODE -> OUT : sendTransform (odom -> base_link)
+    NODE -> OUT : publish scan_matcher/out_points
+    opt out.is_keyframe
+      NODE -> OUT : publish scan_matcher/keyframe_odom\n(cov[0] = is_valid ? 0 : 9999)
+    end
+  end
+else IMU data not yet caught up to scan.end_time
+  CORE --> NODE : empty outputs (wait next IMU)
+  deactivate CORE
+end
+deactivate NODE
+
+... Wall Timer (local_map.publish_rate) ...
+NODE -> CORE : getLocalMap()
+CORE -> MAP : lock map_mtx_ & copy points
+MAP --> CORE : PointCloud
+CORE --> NODE : local_map
+NODE -> OUT : publish scan_matcher/local_map
+@enduml

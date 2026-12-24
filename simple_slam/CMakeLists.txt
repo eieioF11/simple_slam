@@ -19,6 +19,8 @@ endif()
 
 # find dependencies
 find_package(ament_cmake_auto REQUIRED)
+find_package(Boost REQUIRED)
+find_package(Eigen3 REQUIRED)
 find_package(PCL REQUIRED)
 find_package(OpenMP)
 if (OPENMP_FOUND)
@@ -54,9 +56,27 @@ target_link_libraries(iridescence_viewer_component
 )
 target_compile_definitions(iridescence_viewer_component PRIVATE ${PCL_DEFINITIONS})
 
+# create web_viewer component
+ament_auto_add_library(web_viewer_component SHARED
+  src/web_viewer_main.cpp
+)
+target_include_directories(web_viewer_component PRIVATE
+  include
+  ${Boost_INCLUDE_DIRS}
+  ${EIGEN3_INCLUDE_DIR}
+)
+
+rclcpp_components_register_node(web_viewer_component
+  PLUGIN      "simple_slam::WebViewer"
+  EXECUTABLE  web_viewer
+)
+target_link_libraries(web_viewer_component
+  pthread
+)
+
 # install config
 install(
-  DIRECTORY config launch
+  DIRECTORY config launch web
   DESTINATION share/${PROJECT_NAME}/
 )
 

@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#161b24" />
+  <title>simple_slam Web Viewer</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Top Tab & Action Bar -->
+    <header class="topbar">
+      <div class="topbar-brand">
+        <span class="status-dot" id="conn-dot" title="WebSocket status"></span>
+        <span class="brand-title">simple_slam</span>
+        <span class="conn-label" id="conn-label">Connecting...</span>
+      </div>
+
+      <!-- View Switch Tabs (populated from VIEW_TABS in app.js) -->
+      <nav class="tab-strip" id="view-tabs" aria-label="Views"></nav>
+
+      <!-- Top Tab-style Action Buttons (system controls + server actions + client quick actions) -->
+      <div class="action-strip" id="action-tabs" aria-label="Actions">
+        <div class="tab-group" id="system-actions">
+          <button class="tab-action-btn" id="btn-slam-panel" title="Launch / Stop SLAM">
+            <span class="mini-dot" id="dot-slam"></span>
+            <span id="label-slam-btn">SLAM</span>
+          </button>
+          <button class="tab-action-btn" id="btn-rosbag-panel" title="Record Rosbag">
+            <span class="mini-dot" id="dot-rosbag"></span>
+            <span id="label-rosbag-btn">Rosbag</span>
+          </button>
+          <button class="tab-action-btn" id="btn-sysmon-panel" title="CPU / Memory / Temp / Disk Monitor">
+            <span class="mini-dot" id="dot-sysmon"></span>
+            <span id="label-sysmon-btn">CPU --%</span>
+          </button>
+        </div>
+        <div class="tab-group" id="server-actions"></div>
+        <div class="tab-group" id="client-actions"></div>
+        <div class="tab-group">
+          <button class="tab-action-btn danger" id="btn-shutdown-open" title="Shutdown host PC">Shutdown</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Anchored Top Popovers (SLAM Launch & Rosbag Recorder) -->
+    <div class="top-popover hidden" id="popover-slam" role="dialog" aria-label="SLAM Launcher">
+      <div class="popover-header">
+        <span>SLAM Launch Control</span>
+        <button class="icon-btn" data-close-popover="popover-slam">&times;</button>
+      </div>
+      <div class="popover-body">
+        <div class="status-banner" id="slam-status-banner">
+          <span class="mini-dot" id="dot-slam-banner"></span>
+          <span id="slam-status-text">IDLE</span>
+        </div>
+        <div class="ctrl-group">
+          <label for="slam-launch-dir-input">Launch Directory (empty = auto)</label>
+          <div class="inline-row">
+            <input type="text" id="slam-launch-dir-input" value="" placeholder="auto (simple_slam/launch)" />
+            <button class="mini-btn" id="btn-apply-launch-dir" title="Apply directory and rescan">Apply</button>
+          </div>
+        </div>
+        <div class="ctrl-group">
+          <label for="slam-launch-select">Launch File</label>
+          <div class="inline-row">
+            <select id="slam-launch-select"></select>
+            <button class="mini-btn" id="btn-refresh-launch" title="Refresh launch files">&#x21bb;</button>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button class="solid-btn primary" id="btn-slam-start">Start SLAM</button>
+          <button class="solid-btn danger" id="btn-slam-stop" disabled>Stop SLAM</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="top-popover wide hidden" id="popover-rosbag" role="dialog" aria-label="Rosbag Recorder">
+      <div class="popover-header">
+        <span>Rosbag Recorder</span>
+        <button class="icon-btn" data-close-popover="popover-rosbag">&times;</button>
+      </div>
+      <div class="popover-body">
+        <div class="status-banner" id="bag-status-banner">
+          <span class="mini-dot" id="dot-bag-banner"></span>
+          <span id="bag-status-text">IDLE</span>
+        </div>
+        <div class="ctrl-group">
+          <label for="bag-dir-input">Save Directory (default: ~/rosbag)</label>
+          <input type="text" id="bag-dir-input" value="~/rosbag" placeholder="~/rosbag" />
+        </div>
+        <div class="ctrl-group">
+          <label for="bag-name-input">Bag Name Prefix (optional)</label>
+          <input type="text" id="bag-name-input" value="" placeholder="rosbag (auto timestamp)" />
+        </div>
+        <div class="ctrl-group">
+          <div class="topic-header">
+            <label>Topics (<span id="bag-topic-count">0 / 0</span>)</label>
+            <div class="topic-presets">
+              <button class="mini-btn" id="btn-topics-exclude-heavy" title="Exclude /map, global_map, local_map, rosout, etc.">No Heavy</button>
+              <button class="mini-btn" id="btn-topics-all">All</button>
+              <button class="mini-btn" id="btn-topics-none">None</button>
+              <button class="mini-btn" id="btn-topics-refresh" title="Refresh active ROS 2 topics">&#x21bb;</button>
+            </div>
+          </div>
+          <input type="text" id="bag-topic-search" class="topic-search" placeholder="Filter topics..." />
+          <div class="topic-list" id="bag-topic-list">
+            <div class="topic-empty">Waiting for ROS 2 topics...</div>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button class="solid-btn primary" id="btn-bag-start">Start Recording</button>
+          <button class="solid-btn danger" id="btn-bag-stop" disabled>Stop Recording</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- System Resource Monitor Popover (CPU / Memory / Temp / Disk) -->
+    <div class="top-popover hidden" id="popover-sysmon" role="dialog" aria-label="System Monitor">
+      <div class="popover-header">
+        <span>System Monitor</span>
+        <button class="icon-btn" data-close-popover="popover-sysmon">&times;</button>
+      </div>
+      <div class="popover-body">
+        <div class="jsk-pies-grid" id="sysmon-pies"></div>
+
+        <div class="sysmon-chart-wrap">
+          <canvas id="canvas-sysmon" width="316" height="86"></canvas>
+          <div class="sysmon-legend">
+            <span><i class="legend-dot cpu"></i>CPU</span>
+            <span><i class="legend-dot mem"></i>MEM</span>
+          </div>
+        </div>
+
+        <div class="metric-block">
+          <div class="metric-row">
+            <span class="metric-label">CPU Cores</span>
+            <span class="metric-val" id="sysmon-cpu-val">--%</span>
+          </div>
+          <div class="cores-grid" id="sysmon-cores"></div>
+        </div>
+
+        <div class="sysmon-details-grid">
+          <div class="sysmon-kv">
+            <span class="hud-key">Memory</span>
+            <span class="metric-val" id="sysmon-mem-val">-- / -- GB</span>
+          </div>
+          <div class="sysmon-kv">
+            <span class="hud-key">Disk (Rosbag)</span>
+            <span class="metric-val" id="sysmon-disk-val">-- GB free</span>
+          </div>
+          <div class="sysmon-kv" id="sysmon-temp-row">
+            <span class="hud-key">Temp</span>
+            <span class="metric-val" id="sysmon-temp-val">-- °C</span>
+          </div>
+          <div class="sysmon-kv">
+            <span class="hud-key">Load (1/5/15m)</span>
+            <span class="metric-val" id="sysmon-load-val">-- / -- / --</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Shutdown Confirmation Modal -->
+    <div class="modal-backdrop hidden" id="modal-shutdown" role="dialog" aria-modal="true" aria-labelledby="shutdown-modal-title">
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <span id="shutdown-modal-title">PC シャットダウンの確認</span>
+          <button class="icon-btn" id="btn-shutdown-close">&times;</button>
+        </div>
+        <div class="modal-body">
+          <p class="modal-warn">ホスト PC をシャットダウン（電源OFF）します。よろしいですか？</p>
+          <p class="modal-note">実行中の Rosbag 記録や SLAM プロセスがある場合は、安全に停止してからシャットダウンを実行します。</p>
+          <div class="modal-status-box" id="shutdown-active-info"></div>
+        </div>
+        <div class="modal-footer">
+          <button class="solid-btn" id="btn-shutdown-cancel">キャンセル</button>
+          <button class="solid-btn danger" id="btn-shutdown-confirm">シャットダウン実行</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Delete Rosbag Confirmation Modal -->
+    <div class="modal-backdrop hidden" id="modal-delete-bags" role="dialog" aria-modal="true" aria-labelledby="delete-bags-modal-title">
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <span id="delete-bags-modal-title">Rosbag 削除の確認</span>
+          <button class="icon-btn" id="btn-delbag-close">&times;</button>
+        </div>
+        <div class="modal-body">
+          <p class="modal-warn" id="delbag-warn-text">選択した rosbag を完全に削除します。よろしいですか？</p>
+          <p class="modal-note">この操作は元に戻せません。</p>
+          <div class="modal-status-box delbag-target-list" id="delbag-target-list"></div>
+        </div>
+        <div class="modal-footer">
+          <button class="solid-btn" id="btn-delbag-cancel">キャンセル</button>
+          <button class="solid-btn danger" id="btn-delbag-confirm">削除を実行</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <!-- 3D View Container (Global / Local / Split) -->
+      <section class="view-pane active" id="pane-3d">
+        <div class="viewport-grid" id="viewport-grid" data-layout="global">
+          <div class="viewport-box" id="vp-global">
+            <div class="viewport-badge">Global Map (3D)</div>
+            <canvas id="canvas-global"></canvas>
+          </div>
+          <div class="viewport-box" id="vp-local">
+            <div class="viewport-badge">Local Map (3D)</div>
+            <canvas id="canvas-local"></canvas>
+          </div>
+        </div>
+
+        <!-- JSK-style PieChart Overlay HUD on 3D Viewport -->
+        <div class="jsk-overlay" id="jsk-overlay" title="Click for detailed System Monitor"></div>
+
+        <!-- Bottom-Left Compact Telemetry HUD (tap on mobile to collapse/expand) -->
+        <div class="hud-telemetry" id="hud-telemetry" title="Tap to toggle compact view">
+          <div class="hud-summary" id="hud-summary">0.00, 0.00 &bull; -- fps</div>
+          <div class="hud-details">
+            <div class="hud-row"><span class="hud-key">TF</span><span class="hud-val" id="stat-tf">waiting...</span></div>
+            <div class="hud-row"><span class="hud-key">Pos</span><span class="hud-val" id="stat-pos">0.00, 0.00, 0.00</span></div>
+            <div class="hud-row"><span class="hud-key">Yaw</span><span class="hud-val" id="stat-yaw">0.0°</span></div>
+            <div class="hud-row"><span class="hud-key">Pts</span><span class="hud-val" id="stat-pts">G:0 / L:0 / C:0</span></div>
+            <div class="hud-row"><span class="hud-key">Sys</span><span class="hud-val" id="stat-sys">CPU --% / MEM --%</span></div>
+            <div class="hud-row"><span class="hud-key">FPS</span><span class="hud-val" id="stat-fps">--</span></div>
+          </div>
+        </div>
+
+        <!-- Mobile-friendly Floating Quick Zoom & Recenter Controls -->
+        <div class="touch-fab-stack" aria-label="Quick camera controls">
+          <button class="fab-btn" id="btn-fab-zoom-in" title="Zoom In">+</button>
+          <button class="fab-btn" id="btn-fab-zoom-out" title="Zoom Out">&minus;</button>
+          <button class="fab-btn" id="btn-fab-recenter" title="Recenter Camera">&#x25CE;</button>
+        </div>
+
+        <!-- Right Collapsible Controls Panel -->
+        <aside class="controls-panel" id="controls-panel">
+          <div class="panel-header">
+            <span>Display &amp; Camera</span>
+            <button class="icon-btn" id="btn-close-controls" title="Hide panel">&times;</button>
+          </div>
+          <div class="panel-body">
+            <div class="ctrl-group">
+              <label for="ctrl-follow">Follow Mode</label>
+              <select id="ctrl-follow">
+                <option value="off">Off</option>
+                <option value="lookat" selected>LookAt (Orbit)</option>
+                <option value="topdown">TopDown Follow</option>
+              </select>
+            </div>
+            <div class="ctrl-group">
+              <label for="ctrl-camera">Camera Mode</label>
+              <select id="ctrl-camera">
+                <option value="orbit" selected>Orbit (3D)</option>
+                <option value="topdown">TopDown (2D)</option>
+              </select>
+            </div>
+            <div class="ctrl-group">
+              <label for="ctrl-point-size">Point Size: <span id="val-point-size">2.5</span> px</label>
+              <input type="range" id="ctrl-point-size" min="1.0" max="8.0" step="0.5" value="2.5" />
+            </div>
+            <div class="ctrl-group">
+              <label for="ctrl-z-min">Z Color Range (<span id="val-z-range">-1.0 ~ 4.0</span> m)</label>
+              <div class="dual-range">
+                <input type="number" id="ctrl-z-min" value="-1.0" step="0.5" title="Z min" />
+                <span>~</span>
+                <input type="number" id="ctrl-z-max" value="4.0" step="0.5" title="Z max" />
+              </div>
+            </div>
+            <div class="ctrl-divider"></div>
+            <div class="ctrl-title">Layers</div>
+            <label class="ctrl-check"><input type="checkbox" id="layer-global" checked /> Global Map (Rainbow)</label>
+            <label class="ctrl-check"><input type="checkbox" id="layer-local" /> Local Map in Global View</label>
+            <label class="ctrl-check"><input type="checkbox" id="layer-current" checked /> Current Scan (White)</label>
+            <label class="ctrl-check"><input type="checkbox" id="layer-path" checked /> Optimized Path (Green)</label>
+            <label class="ctrl-check"><input type="checkbox" id="layer-grid2d" checked /> 2D Occupancy Plane</label>
+            <label class="ctrl-check"><input type="checkbox" id="layer-floor" checked /> Ground Reference Grid</label>
+            <label class="ctrl-check"><input type="checkbox" id="layer-axes" checked /> TF Axes (map / base / odom)</label>
+            <label class="ctrl-check"><input type="checkbox" id="layer-jsk" checked /> JSK PieChart Overlay</label>
+            <div class="ctrl-divider"></div>
+            <div class="ctrl-hint">
+              PC: Left Rotate &bull; Right/Shift Pan &bull; Wheel Zoom<br />
+              Mobile: 1-finger Rotate &bull; 2-finger Pan/Pinch &bull; Double-tap Reset
+            </div>
+          </div>
+        </aside>
+      </section>
+
+      <!-- 2D Occupancy Grid View -->
+      <section class="view-pane" id="pane-grid">
+        <div class="grid-toolbar">
+          <span id="grid-info">Waiting for /map OccupancyGrid...</span>
+          <button class="mini-btn" id="btn-grid-fit">Fit Map</button>
+        </div>
+        <canvas id="canvas-grid2d"></canvas>
+      </section>
+
+      <!-- Full Logs View -->
+      <section class="view-pane" id="pane-logs">
+        <div class="log-toolbar">
+          <div class="log-filters" id="log-filters-full">
+            <button class="filter-chip active" data-level="ALL">ALL</button>
+            <button class="filter-chip" data-level="DEBUG">DEBUG</button>
+            <button class="filter-chip" data-level="INFO">INFO</button>
+            <button class="filter-chip" data-level="WARN">WARN</button>
+            <button class="filter-chip" data-level="ERROR">ERROR</button>
+          </div>
+          <input type="text" id="log-search" class="log-search" placeholder="Filter logs..." />
+          <label class="ctrl-check inline"><input type="checkbox" id="log-autoscroll" checked /> Auto-scroll</label>
+          <button class="mini-btn" id="btn-log-clear">Clear</button>
+        </div>
+        <div class="log-list" id="log-list-full"></div>
+      </section>
+
+      <!-- Unified Management Tab (Rosbags + YAML Parameters) -->
+      <section class="view-pane" id="pane-manage">
+        <div class="manage-subtabs" role="tablist">
+          <button class="manage-subtab active" id="subtab-bags" data-subtab="bags">Rosbags 管理</button>
+          <button class="manage-subtab" id="subtab-params" data-subtab="params">Parameters (YAML)</button>
+        </div>
+
+        <!-- Sub-panel 1: Rosbags Management -->
+        <div class="manage-subpane active" id="manage-panel-bags">
+          <div class="bagmgr-toolbar">
+            <div class="bagmgr-dir-row">
+              <label for="bagmgr-dir-input">Dir</label>
+              <input type="text" id="bagmgr-dir-input" value="~/rosbag" placeholder="~/rosbag" />
+              <button class="mini-btn" id="btn-bagmgr-refresh" title="Reload rosbag directory">&#x21bb; Reload</button>
+            </div>
+            <div class="bagmgr-actions-row">
+              <input type="text" id="bagmgr-search" class="log-search" placeholder="Filter rosbag name..." />
+              <div class="bagmgr-btn-group">
+                <button class="mini-btn" id="btn-bagmgr-select-all">Select All</button>
+                <button class="mini-btn" id="btn-bagmgr-clear-sel">Clear</button>
+                <button class="mini-btn danger" id="btn-bagmgr-delete-selected" disabled>Delete Selected (0)</button>
+              </div>
+            </div>
+            <div class="bagmgr-summary" id="bagmgr-summary">Loading...</div>
+          </div>
+          <div class="bagmgr-list" id="bagmgr-list">
+            <div class="topic-empty">Manage タブを開くとディレクトリを読み込みます...</div>
+          </div>
+        </div>
+
+        <!-- Sub-panel 2: YAML Parameter Editor -->
+        <div class="manage-subpane" id="manage-panel-params">
+          <div class="bagmgr-toolbar">
+            <div class="bagmgr-dir-row">
+              <label for="cfg-file-select">YAML</label>
+              <select id="cfg-file-select" class="cfg-select"></select>
+              <button class="mini-btn" id="btn-cfg-reload" title="Reload YAML file">&#x21bb; Reload</button>
+            </div>
+            <div class="bagmgr-dir-row">
+              <label for="cfg-dir-input">Dir</label>
+              <input type="text" id="cfg-dir-input" value="" placeholder="auto (simple_slam/config)" />
+              <button class="mini-btn" id="btn-cfg-apply-dir" title="Apply config directory">Apply</button>
+            </div>
+            <div class="bagmgr-actions-row">
+              <input type="text" id="cfg-search" class="log-search" placeholder="Filter parameter key / comment..." />
+              <div class="bagmgr-btn-group">
+                <button class="mini-btn active" id="btn-cfg-mode-form">Form</button>
+                <button class="mini-btn" id="btn-cfg-mode-raw">Raw YAML</button>
+                <button class="mini-btn" id="btn-cfg-discard" disabled>Revert All</button>
+                <button class="mini-btn primary" id="btn-cfg-save" disabled>Save Changes</button>
+              </div>
+            </div>
+            <div class="bagmgr-summary" id="cfg-summary">Select a YAML file to inspect and edit parameters.</div>
+          </div>
+
+          <div class="cfg-form-list" id="cfg-form-list">
+            <div class="topic-empty">Parameters タブを開くと YAML ファイルを読み込みます...</div>
+          </div>
+
+          <div class="cfg-raw-wrap hidden" id="cfg-raw-wrap">
+            <textarea id="cfg-raw-editor" class="cfg-raw-editor" spellcheck="false"></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- Collapsible Bottom Log Drawer (for peeking logs in 3D/2D views) -->
+      <div class="log-drawer" id="log-drawer">
+        <div class="log-drawer-header">
+          <span>System Logs (/rosout)</span>
+          <div class="log-drawer-actions">
+            <button class="mini-btn" id="btn-drawer-clear">Clear</button>
+            <button class="icon-btn" id="btn-drawer-close">&times;</button>
+          </div>
+        </div>
+        <div class="log-list compact" id="log-list-drawer"></div>
+      </div>
+    </main>
+
+    <!-- Toast Notifications -->
+    <div class="toast-container" id="toast-container"></div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
