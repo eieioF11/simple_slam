@@ -1,6 +1,6 @@
 # simple_slam
 
-[![workflow](https://github.com/eieioF11/simple_slam/actions/workflows/release.yml/badge.svg)](https://github.com/eieioF11/simple_slam/actions/workflows/release.yml)
+[![Release .deb](https://github.com/eieioF11/simple_slam/actions/workflows/release.yml/badge.svg)](https://github.com/eieioF11/simple_slam/actions/workflows/release.yml)
 
 `simple_slam` is a ROS 2 package for LiDAR SLAM with loop closure, pose graph optimization, map building, and 3D visualization.
 
