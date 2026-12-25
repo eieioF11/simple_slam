@@ -15,8 +15,11 @@
     <!-- Top Tab & Action Bar -->
     <header class="topbar">
       <div class="topbar-brand">
-        <span class="status-dot" id="conn-dot" title="WebSocket status"></span>
-        <span class="brand-title">simple_slam</span>
+        <button type="button" class="brand-switcher-btn" id="btn-viewer-switcher" aria-haspopup="menu" aria-expanded="false" title="Switch Web Viewer">
+          <span class="status-dot" id="conn-dot" title="WebSocket status"></span>
+          <span class="brand-title">simple_slam</span>
+          <span class="brand-caret" aria-hidden="true">&#x25BE;</span>
+        </button>
         <span class="conn-label" id="conn-label">Connecting...</span>
       </div>
 
@@ -46,6 +49,15 @@
         </div>
       </div>
     </header>
+
+    <!-- Viewer Switcher Dropdown (simple_slam <-> mpc_navigation) -->
+    <div class="top-popover viewer-switcher-popover hidden" id="popover-viewer-switcher" role="menu" aria-label="Switch Web Viewer">
+      <div class="viewer-switcher-header">
+        <span>Switch Viewer</span>
+        <button type="button" class="mini-btn" id="btn-viewer-refresh" title="Check viewer status">&#x21bb;</button>
+      </div>
+      <div class="viewer-switcher-list" id="viewer-switcher-list"></div>
+    </div>
 
     <!-- Anchored Top Popovers (SLAM Launch & Rosbag Recorder) -->
     <div class="top-popover hidden" id="popover-slam" role="dialog" aria-label="SLAM Launcher">

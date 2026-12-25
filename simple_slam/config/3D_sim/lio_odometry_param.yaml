@@ -21,8 +21,10 @@ lio_odometry:
         min_trans: 2.0 # 0.5m → 2.0m（時速20km走行でのキーフレーム過多を防止）
         min_rot: 0.3
 
-      imu_acc_scale: 9.81
-      T_lidar_imu: [-0.011, -0.02329, 0.04412, 0.0, 0.0, 0.0, 1.0]
+      # imu_acc_scale: 9.81
+      # T_lidar_imu: [-0.011, -0.02329, 0.04412, 0.0, 0.0, 0.0, 1.0]
+      imu_acc_scale: 1.0
+      T_lidar_imu: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
 
       lidar_point_sigma: 0.02
       imu:

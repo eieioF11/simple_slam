@@ -159,6 +159,11 @@
         search: "",
         showListToast: false,
       },
+      viewers: {
+        rosPeers: new Map(),
+        probeState: new Map(),
+        probeSeq: 0,
+      },
     },
   };
 
@@ -1541,7 +1546,7 @@
     if (n === "/map" || n.endsWith("/map")) return true;
     if (n.includes("global_map") || n.includes("local_map")) return true;
     if (n.includes("optimized_path") || n.includes("marker")) return true;
-    if (n === "/rosout" || n === "/parameter_events") return true;
+    if (n === "/rosout" || n === "/parameter_events" || n === "/web_viewer/registry") return true;
     if (t.includes("occupancygrid") || t.includes("markerarray")) return true;
     return false;
   }
@@ -1556,7 +1561,11 @@
         refreshClientButtons();
       }
       pop.classList.remove("hidden");
-      document.getElementById(btnId).classList.add("active");
+      const btn = document.getElementById(btnId);
+      if (btn) {
+        btn.classList.add("active");
+        if (btn.hasAttribute("aria-expanded")) btn.setAttribute("aria-expanded", "true");
+      }
       if (onOpen) onOpen();
     }
   }
@@ -1566,6 +1575,227 @@
     document.getElementById("btn-slam-panel").classList.remove("active");
     document.getElementById("btn-rosbag-panel").classList.remove("active");
     document.getElementById("btn-sysmon-panel").classList.remove("active");
+    const swBtn = document.getElementById("btn-viewer-switcher");
+    if (swBtn) {
+      swBtn.classList.remove("active");
+      swBtn.setAttribute("aria-expanded", "false");
+    }
+  }
+
+  // =========================================================================
+  // 8.2 Viewer Switcher Dropdown (simple_slam <-> mpc_navigation)
+  // =========================================================================
+  const CURRENT_VIEWER_ID = "simple_slam";
+  const DEFAULT_VIEWERS = [
+    { id: "simple_slam",    label: "simple_slam",    description: "SLAM / Mapping",   defaultPort: 8080 },
+    { id: "mpc_navigation", label: "mpc_navigation", description: "Navigation / MPC", defaultPort: 8081 },
+  ];
+
+  function buildViewerUrl(port) {
+    const proto = location.protocol === "https:" ? "https:" : "http:";
+    const rawHost = location.hostname || "localhost";
+    const host = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost;
+    return `${proto}//${host}:${port}/`;
+  }
+
+  function getViewerEntries() {
+    const vw = state.system.viewers;
+    const entries = [];
+    const seen = new Set();
+
+    const makeEntry = (id, defLabel, defDesc, defPort) => {
+      const ros = vw.rosPeers.get(id);
+      const probe = vw.probeState.get(id);
+      const isCurrent = id === CURRENT_VIEWER_ID;
+      const curPort = Number(location.port) || defPort;
+      const port = isCurrent
+        ? ((ros && ros.port) || curPort)
+        : ((ros && ros.port) || (probe && probe.port) || defPort);
+      let status = "offline";
+      if (isCurrent || (ros && ros.online)) {
+        status = "online";
+      } else if (probe && probe.status) {
+        status = probe.status;
+      }
+      return {
+        id,
+        label: (ros && ros.label) || defLabel || id,
+        description: (ros && ros.description) || defDesc || "Web Viewer",
+        port,
+        current: isCurrent,
+        status,
+        rosConfirmed: Boolean(ros && ros.online),
+      };
+    };
+
+    for (const def of DEFAULT_VIEWERS) {
+      seen.add(def.id);
+      entries.push(makeEntry(def.id, def.label, def.description, def.defaultPort));
+    }
+    for (const [id, ros] of vw.rosPeers.entries()) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      entries.push(makeEntry(id, ros.label, ros.description, ros.port || 8080));
+    }
+    return entries;
+  }
+
+  async function probeViewerHealth(port, timeoutMs = 1000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(`${buildViewerUrl(port)}api/health`, {
+        method: "GET",
+        cache: "no-store",
+        signal: ctrl.signal,
+      });
+      if (!res.ok) return { ok: false };
+      let data = null;
+      try { data = await res.json(); } catch (_) {}
+      return { ok: true, data };
+    } catch (_) {
+      return { ok: false };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function probePeerViewers() {
+    const vw = state.system.viewers;
+    const seq = ++vw.probeSeq;
+    const entries = getViewerEntries();
+    const targets = entries.filter((e) => !e.current && !e.rosConfirmed);
+    if (targets.length === 0) {
+      renderViewerSwitcher();
+      return;
+    }
+    for (const t of targets) {
+      vw.probeState.set(t.id, { status: "checking", port: t.port });
+    }
+    renderViewerSwitcher();
+
+    for (const t of targets) {
+      probeViewerHealth(t.port, 1000).then((res) => {
+        if (vw.probeSeq !== seq) return;
+        vw.probeState.set(t.id, {
+          status: res.ok ? "online" : "offline",
+          port: (res.ok && res.data && Number(res.data.port)) || t.port,
+        });
+        renderViewerSwitcher();
+      });
+    }
+  }
+
+  function positionViewerSwitcher() {
+    const btn = document.getElementById("btn-viewer-switcher");
+    const pop = document.getElementById("popover-viewer-switcher");
+    if (!btn || !pop) return;
+    const rect = btn.getBoundingClientRect();
+    const popW = Math.min(276, window.innerWidth - 20);
+    const left = Math.max(10, Math.min(rect.left, window.innerWidth - popW - 10));
+    pop.style.left = `${Math.round(left)}px`;
+  }
+
+  function renderViewerSwitcher() {
+    const listEl = document.getElementById("viewer-switcher-list");
+    if (!listEl) return;
+    const entries = getViewerEntries();
+    listEl.innerHTML = "";
+
+    for (const v of entries) {
+      const url = buildViewerUrl(v.port);
+      const row = document.createElement("div");
+      row.className = "viewer-item" + (v.current ? " current" : "") + (v.status === "offline" ? " offline" : "");
+
+      const mainBtn = document.createElement("button");
+      mainBtn.type = "button";
+      mainBtn.className = "viewer-item-main";
+      mainBtn.setAttribute("role", "menuitem");
+
+      const dot = document.createElement("span");
+      dot.className = "mini-dot" + (v.status === "online" ? " running" : "");
+
+      const info = document.createElement("div");
+      info.className = "viewer-item-info";
+
+      const head = document.createElement("div");
+      head.className = "viewer-item-head";
+
+      const name = document.createElement("span");
+      name.className = "viewer-item-name";
+      name.textContent = v.label;
+
+      const badge = document.createElement("span");
+      if (v.current) {
+        badge.className = "viewer-badge current";
+        badge.textContent = "Current";
+      } else if (v.status === "online") {
+        badge.className = "viewer-badge online";
+        badge.textContent = "Online";
+      } else if (v.status === "checking") {
+        badge.className = "viewer-badge";
+        badge.textContent = "Checking...";
+      } else {
+        badge.className = "viewer-badge";
+        badge.textContent = "Offline";
+      }
+
+      head.appendChild(name);
+      head.appendChild(badge);
+
+      const meta = document.createElement("div");
+      meta.className = "viewer-item-meta";
+      meta.textContent = `${v.description} • :${v.port}`;
+
+      info.appendChild(head);
+      info.appendChild(meta);
+      mainBtn.appendChild(dot);
+      mainBtn.appendChild(info);
+
+      mainBtn.addEventListener("click", async () => {
+        if (v.current) {
+          closeAllPopovers();
+          return;
+        }
+        if (v.status === "online") {
+          window.location.href = url;
+          return;
+        }
+        const res = await probeViewerHealth(v.port, 900);
+        if (res.ok) {
+          window.location.href = url;
+        } else {
+          state.system.viewers.probeState.set(v.id, { status: "offline", port: v.port });
+          renderViewerSwitcher();
+          showToast(`${v.label} (:${v.port}) に接続できません。起動を確認するか、右の ↗ から開いてください。`, "error");
+        }
+      });
+
+      row.appendChild(mainBtn);
+
+      if (v.current) {
+        const chk = document.createElement("span");
+        chk.className = "viewer-item-check";
+        chk.setAttribute("aria-hidden", "true");
+        chk.textContent = "✓";
+        row.appendChild(chk);
+      } else {
+        const ext = document.createElement("a");
+        ext.className = "viewer-item-newtab";
+        ext.href = url;
+        ext.target = "_blank";
+        ext.rel = "noopener noreferrer";
+        ext.title = `Open ${v.label} in new tab`;
+        ext.textContent = "↗";
+        ext.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          closeAllPopovers();
+        });
+        row.appendChild(ext);
+      }
+
+      listEl.appendChild(row);
+    }
   }
 
   function handleSystemState(msg) {
@@ -1636,6 +1866,19 @@
       if (state.system.cpuHistory.length > 60) state.system.cpuHistory.shift();
       if (state.system.memHistory.length > 60) state.system.memHistory.shift();
       updateSysmonUi();
+    }
+
+    // 6. Discovered sibling Web Viewers (via ROS 2 /web_viewer/registry)
+    if (Array.isArray(msg.viewers)) {
+      const map = new Map();
+      for (const v of msg.viewers) {
+        if (v && v.id) map.set(v.id, v);
+      }
+      state.system.viewers.rosPeers = map;
+      const pop = document.getElementById("popover-viewer-switcher");
+      if (pop && !pop.classList.contains("hidden")) {
+        renderViewerSwitcher();
+      }
     }
   }
 
@@ -1987,6 +2230,28 @@
   }
 
   // Bind Top Popover & Modal Events
+  document.getElementById("btn-viewer-switcher").addEventListener("click", (e) => {
+    e.stopPropagation();
+    togglePopover("popover-viewer-switcher", "btn-viewer-switcher", () => {
+      positionViewerSwitcher();
+      renderViewerSwitcher();
+      probePeerViewers();
+    });
+  });
+
+  document.getElementById("btn-viewer-refresh").addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.system.viewers.probeState.clear();
+    probePeerViewers();
+  });
+
+  window.addEventListener("resize", () => {
+    const pop = document.getElementById("popover-viewer-switcher");
+    if (pop && !pop.classList.contains("hidden")) {
+      positionViewerSwitcher();
+    }
+  });
+
   document.getElementById("btn-slam-panel").addEventListener("click", (e) => {
     e.stopPropagation();
     togglePopover("popover-slam", "btn-slam-panel", () => sendServerAction("refresh_launch_files"));
@@ -2010,7 +2275,7 @@
   });
 
   document.addEventListener("click", (e) => {
-    if (!e.target.closest(".top-popover") && !e.target.closest("#system-actions")) {
+    if (!e.target.closest(".top-popover") && !e.target.closest("#system-actions") && !e.target.closest("#btn-viewer-switcher")) {
       closeAllPopovers();
     }
   });

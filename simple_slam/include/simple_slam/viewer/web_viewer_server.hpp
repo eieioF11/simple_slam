@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -59,6 +60,7 @@ namespace simple_slam {
     std::string host      = "0.0.0.0";
     uint16_t port         = 8080;
     std::string web_root  = "";
+    std::string app_name  = "simple_slam";
     size_t max_log_buffer = 500;
   };
 
@@ -126,6 +128,21 @@ namespace simple_slam {
     if (json.compare(i, 4, "true") == 0) return true;
     if (json.compare(i, 5, "false") == 0) return false;
     return default_val;
+  }
+
+  inline int extractJsonIntField(const std::string& json, const std::string& key, int default_val = 0) {
+    const std::string pattern = "\"" + key + "\"";
+    size_t key_pos            = json.find(pattern);
+    if (key_pos == std::string::npos) return default_val;
+    size_t colon_pos = json.find(':', key_pos + pattern.size());
+    if (colon_pos == std::string::npos) return default_val;
+    size_t i = colon_pos + 1;
+    while (i < json.size() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\n' || json[i] == '\r')) ++i;
+    if (i >= json.size()) return default_val;
+    char* end_ptr = nullptr;
+    long val      = std::strtol(json.c_str() + i, &end_ptr, 10);
+    if (end_ptr == json.c_str() + i) return default_val;
+    return static_cast<int>(val);
   }
 
   inline std::vector<std::string> extractJsonStringArrayField(const std::string& json, const std::string& key) {
@@ -511,7 +528,9 @@ namespace simple_slam {
         if (target == "/api/health") {
           res->result(http::status::ok);
           res->set(http::field::content_type, "application/json");
-          res->body() = "{\"status\":\"ok\",\"clients\":" + std::to_string(server_.clientCount()) + "}";
+          res->set(http::field::access_control_allow_origin, "*");
+          res->body() = "{\"status\":\"ok\",\"app\":\"" + escapeJsonString(server_.cfg_.app_name) + "\",\"port\":" +
+                        std::to_string(server_.cfg_.port) + ",\"clients\":" + std::to_string(server_.clientCount()) + "}";
           res->prepare_payload();
           writeResponse(res);
           return;

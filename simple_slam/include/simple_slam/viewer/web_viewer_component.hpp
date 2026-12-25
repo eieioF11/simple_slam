@@ -25,6 +25,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/trigger.hpp>
 
 #include <tf2_eigen/tf2_eigen.hpp>
@@ -48,6 +49,8 @@ namespace simple_slam {
       server_cfg.host     = param<std::string>("web_viewer.host", "0.0.0.0");
       server_cfg.port     = static_cast<uint16_t>(param<int>("web_viewer.port", 8080));
       server_cfg.web_root = param<std::string>("web_viewer.web_root", "");
+      server_cfg.app_name = "simple_slam";
+      server_port_        = server_cfg.port;
 
       std::string pkg_share_dir;
       try {
@@ -129,6 +132,23 @@ namespace simple_slam {
       rosout_sub_ = this->create_subscription<rcl_interfaces::msg::Log>(
           "/rosout", rclcpp::QoS(50), std::bind(&WebViewer::rosoutCallback, this, std::placeholders::_1));
 
+      viewer_registry_pub_ = this->create_publisher<std_msgs::msg::String>("/web_viewer/registry", rclcpp::QoS(10));
+      viewer_registry_sub_ = this->create_subscription<std_msgs::msg::String>(
+          "/web_viewer/registry", rclcpp::QoS(10), [this](const std_msgs::msg::String::SharedPtr msg) {
+            std::string id = extractJsonStringField(msg->data, "id");
+            int port       = extractJsonIntField(msg->data, "port", 0);
+            if (id.empty() || id == "simple_slam" || port <= 0 || port > 65535) return;
+            peer_viewer_info_t info;
+            info.id          = id;
+            info.label       = extractJsonStringField(msg->data, "label");
+            info.description = extractJsonStringField(msg->data, "description");
+            if (info.label.empty()) info.label = id;
+            info.port      = static_cast<uint16_t>(port);
+            info.last_seen = std::chrono::steady_clock::now();
+            std::lock_guard<std::mutex> lock(peer_mtx_);
+            peer_viewers_[id] = std::move(info);
+          });
+
       auto pose_period = std::chrono::milliseconds(static_cast<int>(1000.0 / std::max(1.0, pose_rate_hz)));
       pose_timer_      = this->create_wall_timer(pose_period, std::bind(&WebViewer::publishPoseAndStats, this));
       system_timer_    = this->create_wall_timer(std::chrono::seconds(1), std::bind(&WebViewer::publishSystemState, this));
@@ -193,6 +213,17 @@ namespace simple_slam {
     std::string map_frame_id_;
     std::string odom_frame_id_;
     std::string base_frame_id_;
+    uint16_t server_port_ = 8080;
+
+    struct peer_viewer_info_t {
+      std::string id;
+      std::string label;
+      std::string description;
+      uint16_t port = 0;
+      std::chrono::steady_clock::time_point last_seen;
+    };
+    std::mutex peer_mtx_;
+    std::unordered_map<std::string, peer_viewer_info_t> peer_viewers_;
 
     std::string custom_launch_dir_;
     std::string default_launch_dir_;
@@ -236,6 +267,8 @@ namespace simple_slam {
     rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
     rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr grid_map_sub_;
     rclcpp::Subscription<rcl_interfaces::msg::Log>::SharedPtr rosout_sub_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr viewer_registry_pub_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr viewer_registry_sub_;
     rclcpp::TimerBase::SharedPtr pose_timer_;
     rclcpp::TimerBase::SharedPtr system_timer_;
 
@@ -809,6 +842,27 @@ namespace simple_slam {
         metrics = last_metrics_;
       }
 
+      if (viewer_registry_pub_) {
+        std_msgs::msg::String reg_msg;
+        reg_msg.data = "{\"id\":\"simple_slam\",\"label\":\"simple_slam\",\"description\":\"SLAM / Mapping\",\"port\":" +
+                       std::to_string(server_port_) + "}";
+        viewer_registry_pub_->publish(reg_msg);
+      }
+
+      std::vector<peer_viewer_info_t> active_peers;
+      {
+        std::lock_guard<std::mutex> lock(peer_mtx_);
+        auto now = std::chrono::steady_clock::now();
+        for (auto it = peer_viewers_.begin(); it != peer_viewers_.end();) {
+          if (std::chrono::duration<double>(now - it->second.last_seen).count() > 4.0) {
+            it = peer_viewers_.erase(it);
+          } else {
+            active_peers.push_back(it->second);
+            ++it;
+          }
+        }
+      }
+
       std::ostringstream ss;
       ss << "{\"type\":\"system_state\",\"launch_dir\":\"" << escapeJsonString(current_launch_dir) << "\",\"launch_files\":[";
       for (size_t i = 0; i < launch_files.size(); ++i) {
@@ -839,6 +893,12 @@ namespace simple_slam {
         first_topic           = false;
         std::string type_name = kv.second.empty() ? "" : kv.second.front();
         ss << "{\"name\":\"" << escapeJsonString(kv.first) << "\",\"type\":\"" << escapeJsonString(type_name) << "\"}";
+      }
+      ss << "],\"viewers\":[{\"id\":\"simple_slam\",\"label\":\"simple_slam\",\"description\":\"SLAM / Mapping\",\"port\":" << server_port_
+         << ",\"online\":true,\"current\":true}";
+      for (const auto& pv : active_peers) {
+        ss << ",{\"id\":\"" << escapeJsonString(pv.id) << "\",\"label\":\"" << escapeJsonString(pv.label) << "\",\"description\":\""
+           << escapeJsonString(pv.description) << "\",\"port\":" << pv.port << ",\"online\":true,\"current\":false}";
       }
       ss << "]}";
 
