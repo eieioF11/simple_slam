@@ -15,6 +15,8 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -39,6 +41,11 @@ namespace simple_slam {
     double l_free = std::log(0.3 / 0.7);
     double l_max  = 100.0;
     double l_min  = -100.0;
+
+    // Thresholds to trigger full rebuild vs O(1) incremental update
+    double rebuild_trans_thresh = 0.05;
+    double rebuild_rot_thresh   = 0.02;
+    double grid_expand_margin   = 5.0;
   };
 
   struct grid_map_data_t {
@@ -91,49 +98,144 @@ namespace simple_slam {
         return result;
       }
 
-      pcl::PointCloud<pcl::PointXYZ>::Ptr global_cloud(new pcl::PointCloud<pcl::PointXYZ>);
-      std::vector<Eigen::Vector3d> frame_origins;
-      std::vector<pcl::PointCloud<pcl::PointXYZ>::Ptr> transformed_clouds;
-      frame_origins.reserve(optimized_poses.size());
-      transformed_clouds.reserve(optimized_poses.size());
-
-      for (const auto& [id, opt_pose] : optimized_poses) {
-        auto cloud_it = keyframe_clouds_.find(id);
-        if (cloud_it == keyframe_clouds_.end()) {
-          continue;
+      // Build fast lookup of incoming optimized poses that have clouds available
+      std::unordered_map<int, Eigen::Matrix4d> opt_map;
+      opt_map.reserve(optimized_poses.size());
+      for (const auto& [id, pose] : optimized_poses) {
+        if (keyframe_clouds_.find(id) != keyframe_clouds_.end()) {
+          opt_map.emplace(id, pose);
         }
-
-        frame_origins.push_back(opt_pose.block<3, 1>(0, 3));
-
-        Eigen::Matrix4d correction_transform = opt_pose * keyframe_raw_poses_[id].inverse();
-
-        pcl::PointCloud<pcl::PointXYZ>::Ptr transformed_cloud(new pcl::PointCloud<pcl::PointXYZ>);
-        pcl::transformPointCloud(*(cloud_it->second), *transformed_cloud, correction_transform);
-
-        transformed_clouds.push_back(transformed_cloud);
-        *global_cloud += *transformed_cloud;
       }
-
-      if (transformed_clouds.empty()) {
+      if (opt_map.empty()) {
         return result;
       }
 
-      pcl::PointCloud<pcl::PointXYZ>::Ptr filtered_global_cloud(new pcl::PointCloud<pcl::PointXYZ>);
-      pcl::VoxelGrid<pcl::PointXYZ> voxel_filter;
-      voxel_filter.setLeafSize(cfg_.global_voxel_size, cfg_.global_voxel_size, cfg_.global_voxel_size);
-      voxel_filter.setInputCloud(global_cloud);
-      voxel_filter.filter(*filtered_global_cloud);
+      // Detect whether any already-built keyframe moved significantly (e.g. loop closure)
+      bool needs_full_rebuild = built_poses_.empty();
+      if (!needs_full_rebuild) {
+        for (const auto& [id, old_pose] : built_poses_) {
+          auto it = opt_map.find(id);
+          if (it == opt_map.end() || poseChanged(old_pose, it->second)) {
+            needs_full_rebuild = true;
+            break;
+          }
+        }
+      }
 
-      latest_global_cloud_ = filtered_global_cloud;
+      if (needs_full_rebuild) {
+        global_voxels_.clear();
+        built_poses_.clear();
+        log_odds_map_.clear();
+        grid_width_  = 0;
+        grid_height_ = 0;
 
-      grid_map_data_t grid = build2DGridMapWithBayes(transformed_clouds, frame_origins);
+        // Transform all keyframes once and compute tight bounding box before raycasting
+        std::vector<int> ids;
+        std::vector<Eigen::Vector3d> origins;
+        std::vector<pcl::PointCloud<pcl::PointXYZ>::Ptr> clouds;
+        ids.reserve(opt_map.size());
+        origins.reserve(opt_map.size());
+        clouds.reserve(opt_map.size());
+
+        float min_x = std::numeric_limits<float>::max();
+        float max_x = -std::numeric_limits<float>::max();
+        float min_y = std::numeric_limits<float>::max();
+        float max_y = -std::numeric_limits<float>::max();
+        bool has_2d = false;
+
+        for (const auto& [id, opt_pose] : optimized_poses) {
+          auto cloud_it = keyframe_clouds_.find(id);
+          if (cloud_it == keyframe_clouds_.end()) continue;
+
+          Eigen::Matrix4d corr = opt_pose * keyframe_raw_poses_[id].inverse();
+          pcl::PointCloud<pcl::PointXYZ>::Ptr tf_cloud(new pcl::PointCloud<pcl::PointXYZ>);
+          pcl::transformPointCloud(*(cloud_it->second), *tf_cloud, corr.cast<float>());
+
+          accumulateGlobalVoxels(*tf_cloud);
+
+          const Eigen::Vector3d origin = opt_pose.block<3, 1>(0, 3);
+          for (const auto& pt : tf_cloud->points) {
+            if (pt.z < cfg_.z_min_filter || pt.z > cfg_.z_max_filter) continue;
+            has_2d = true;
+            if (pt.x < min_x) min_x = pt.x;
+            if (pt.x > max_x) max_x = pt.x;
+            if (pt.y < min_y) min_y = pt.y;
+            if (pt.y > max_y) max_y = pt.y;
+          }
+          if (has_2d) {
+            if (static_cast<float>(origin.x()) < min_x) min_x = static_cast<float>(origin.x());
+            if (static_cast<float>(origin.x()) > max_x) max_x = static_cast<float>(origin.x());
+            if (static_cast<float>(origin.y()) < min_y) min_y = static_cast<float>(origin.y());
+            if (static_cast<float>(origin.y()) > max_y) max_y = static_cast<float>(origin.y());
+          }
+
+          ids.push_back(id);
+          origins.push_back(origin);
+          clouds.push_back(std::move(tf_cloud));
+          built_poses_[id] = opt_pose;
+        }
+
+        if (ids.empty()) {
+          return result;
+        }
+
+        if (has_2d) {
+          ensureGridBounds(min_x, max_x, min_y, max_y);
+          for (size_t i = 0; i < clouds.size(); ++i) {
+            integrate2DKeyframe(*clouds[i], origins[i]);
+          }
+        }
+      } else {
+        // O(1) incremental update for newly added keyframes only
+        int added_count = 0;
+        for (const auto& [id, opt_pose] : optimized_poses) {
+          if (built_poses_.find(id) != built_poses_.end()) continue;
+          auto cloud_it = keyframe_clouds_.find(id);
+          if (cloud_it == keyframe_clouds_.end()) continue;
+
+          Eigen::Matrix4d corr = opt_pose * keyframe_raw_poses_[id].inverse();
+          pcl::PointCloud<pcl::PointXYZ>::Ptr tf_cloud(new pcl::PointCloud<pcl::PointXYZ>);
+          pcl::transformPointCloud(*(cloud_it->second), *tf_cloud, corr.cast<float>());
+
+          accumulateGlobalVoxels(*tf_cloud);
+
+          const Eigen::Vector3d origin = opt_pose.block<3, 1>(0, 3);
+          float min_x = static_cast<float>(origin.x());
+          float max_x = min_x;
+          float min_y = static_cast<float>(origin.y());
+          float max_y = min_y;
+          bool has_2d = false;
+          for (const auto& pt : tf_cloud->points) {
+            if (pt.z < cfg_.z_min_filter || pt.z > cfg_.z_max_filter) continue;
+            has_2d = true;
+            if (pt.x < min_x) min_x = pt.x;
+            if (pt.x > max_x) max_x = pt.x;
+            if (pt.y < min_y) min_y = pt.y;
+            if (pt.y > max_y) max_y = pt.y;
+          }
+          if (has_2d) {
+            ensureGridBounds(min_x, max_x, min_y, max_y);
+            integrate2DKeyframe(*tf_cloud, origin);
+          }
+
+          built_poses_[id] = opt_pose;
+          added_count++;
+        }
+
+        if (added_count == 0) {
+          return result;
+        }
+      }
+
+      latest_global_cloud_ = extractGlobalCloud();
+      grid_map_data_t grid = export2DGridMap();
       if (!grid.empty()) {
         latest_grid_map_ = grid;
       }
 
       result.updated      = true;
-      result.global_cloud = filtered_global_cloud;
-      result.grid_map     = grid;
+      result.global_cloud = latest_global_cloud_;
+      result.grid_map     = std::move(grid);
       return result;
     }
 
@@ -237,128 +339,207 @@ namespace simple_slam {
     }
 
   private:
+    struct VoxelKey {
+      int32_t x;
+      int32_t y;
+      int32_t z;
+      bool operator==(const VoxelKey& o) const noexcept { return x == o.x && y == o.y && z == o.z; }
+    };
+
+    struct VoxelKeyHash {
+      size_t operator()(const VoxelKey& k) const noexcept {
+        size_t h = static_cast<size_t>(k.x) * 73856093u;
+        h ^= static_cast<size_t>(k.y) * 19349663u;
+        h ^= static_cast<size_t>(k.z) * 83492791u;
+        return h;
+      }
+    };
+
+    struct VoxelAccum {
+      float sx       = 0.0f;
+      float sy       = 0.0f;
+      float sz       = 0.0f;
+      uint32_t count = 0;
+    };
+
     map_builder_config_t cfg_;
     mutable std::mutex mtx_;
 
     std::map<int, pcl::PointCloud<pcl::PointXYZ>::Ptr> keyframe_clouds_;
     std::map<int, Eigen::Matrix4d> keyframe_raw_poses_;
+    std::map<int, Eigen::Matrix4d> built_poses_;
+
+    std::unordered_map<VoxelKey, VoxelAccum, VoxelKeyHash> global_voxels_;
+    int grid_width_    = 0;
+    int grid_height_   = 0;
+    float grid_min_x_  = 0.0f;
+    float grid_min_y_  = 0.0f;
+    std::vector<float> log_odds_map_;
 
     pcl::PointCloud<pcl::PointXYZ>::Ptr latest_global_cloud_{new pcl::PointCloud<pcl::PointXYZ>()};
     grid_map_data_t latest_grid_map_;
 
-    static void bresenhamRay(int x0, int y0, int x1, int y1, std::vector<std::pair<int, int>>& line_cells) {
-      int dx  = std::abs(x1 - x0);
-      int dy  = std::abs(y1 - y0);
-      int sx  = (x0 < x1) ? 1 : -1;
-      int sy  = (y0 < y1) ? 1 : -1;
-      int err = dx - dy;
+    bool poseChanged(const Eigen::Matrix4d& a, const Eigen::Matrix4d& b) const {
+      Eigen::Matrix4d delta = a.inverse() * b;
+      double dt             = delta.block<3, 1>(0, 3).norm();
+      if (dt > cfg_.rebuild_trans_thresh) return true;
+      double trace_r = std::clamp(delta.block<3, 3>(0, 0).trace(), -1.0, 3.0);
+      double dr      = std::acos(std::clamp(0.5 * (trace_r - 1.0), -1.0, 1.0));
+      return dr > cfg_.rebuild_rot_thresh;
+    }
 
-      int x = x0;
-      int y = y0;
-
-      while (true) {
-        line_cells.emplace_back(x, y);
-        if (x == x1 && y == y1) break;
-        int e2 = 2 * err;
-        if (e2 > -dy) {
-          err -= dy;
-          x += sx;
-        }
-        if (e2 < dx) {
-          err += dx;
-          y += sy;
-        }
+    void accumulateGlobalVoxels(const pcl::PointCloud<pcl::PointXYZ>& cloud) {
+      const float inv_leaf = static_cast<float>(1.0 / std::max(1e-4, cfg_.global_voxel_size));
+      for (const auto& pt : cloud.points) {
+        if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) continue;
+        VoxelKey key{static_cast<int32_t>(std::floor(pt.x * inv_leaf)), static_cast<int32_t>(std::floor(pt.y * inv_leaf)),
+                     static_cast<int32_t>(std::floor(pt.z * inv_leaf))};
+        auto& acc = global_voxels_[key];
+        acc.sx += pt.x;
+        acc.sy += pt.y;
+        acc.sz += pt.z;
+        acc.count++;
       }
     }
 
-    grid_map_data_t build2DGridMapWithBayes(const std::vector<pcl::PointCloud<pcl::PointXYZ>::Ptr>& transformed_clouds,
-                                            const std::vector<Eigen::Vector3d>& frame_origins) const {
-      grid_map_data_t grid;
-      if (transformed_clouds.empty()) return grid;
+    pcl::PointCloud<pcl::PointXYZ>::Ptr extractGlobalCloud() const {
+      pcl::PointCloud<pcl::PointXYZ>::Ptr out(new pcl::PointCloud<pcl::PointXYZ>);
+      out->points.reserve(global_voxels_.size());
+      for (const auto& kv : global_voxels_) {
+        const auto& acc = kv.second;
+        if (acc.count == 0) continue;
+        const float inv = 1.0f / static_cast<float>(acc.count);
+        out->points.emplace_back(acc.sx * inv, acc.sy * inv, acc.sz * inv);
+      }
+      out->width    = static_cast<uint32_t>(out->points.size());
+      out->height   = 1;
+      out->is_dense = true;
+      return out;
+    }
 
-      bool has_valid_pt = false;
-      float min_x       = std::numeric_limits<float>::max();
-      float max_x       = -std::numeric_limits<float>::max();
-      float min_y       = std::numeric_limits<float>::max();
-      float max_y       = -std::numeric_limits<float>::max();
+    void ensureGridBounds(float req_min_x, float req_max_x, float req_min_y, float req_max_y) {
+      const float res = static_cast<float>(std::max(1e-3, cfg_.grid_resolution));
+      const float pad = static_cast<float>(std::max(cfg_.grid_padding, 0.5));
 
-      for (const auto& cloud : transformed_clouds) {
-        for (const auto& pt : cloud->points) {
-          if (pt.z < cfg_.z_min_filter || pt.z > cfg_.z_max_filter) continue;
-          has_valid_pt = true;
-          if (pt.x < min_x) min_x = pt.x;
-          if (pt.x > max_x) max_x = pt.x;
-          if (pt.y < min_y) min_y = pt.y;
-          if (pt.y > max_y) max_y = pt.y;
-        }
+      if (grid_width_ <= 0 || grid_height_ <= 0 || log_odds_map_.empty()) {
+        const float margin = static_cast<float>(std::max(cfg_.grid_padding, cfg_.grid_expand_margin));
+        grid_min_x_        = std::floor((req_min_x - margin) / res) * res;
+        grid_min_y_        = std::floor((req_min_y - margin) / res) * res;
+        float max_x        = std::ceil((req_max_x + margin) / res) * res;
+        float max_y        = std::ceil((req_max_y + margin) / res) * res;
+        grid_width_        = std::max(1, static_cast<int>(std::lround((max_x - grid_min_x_) / res)));
+        grid_height_       = std::max(1, static_cast<int>(std::lround((max_y - grid_min_y_) / res)));
+        log_odds_map_.assign(static_cast<size_t>(grid_width_) * static_cast<size_t>(grid_height_), 0.0f);
+        return;
       }
 
-      if (!has_valid_pt) return grid;
+      const float cur_max_x = grid_min_x_ + static_cast<float>(grid_width_) * res;
+      const float cur_max_y = grid_min_y_ + static_cast<float>(grid_height_) * res;
 
-      min_x -= static_cast<float>(cfg_.grid_padding);
-      max_x += static_cast<float>(cfg_.grid_padding);
-      min_y -= static_cast<float>(cfg_.grid_padding);
-      max_y += static_cast<float>(cfg_.grid_padding);
+      if (req_min_x - pad >= grid_min_x_ && req_max_x + pad < cur_max_x && req_min_y - pad >= grid_min_y_ && req_max_y + pad < cur_max_y) {
+        return;
+      }
 
-      int width  = static_cast<int>(std::ceil((max_x - min_x) / cfg_.grid_resolution));
-      int height = static_cast<int>(std::ceil((max_y - min_y) / cfg_.grid_resolution));
+      const float margin = static_cast<float>(std::max(cfg_.grid_padding, cfg_.grid_expand_margin));
+      const int shift_x  = (req_min_x - pad < grid_min_x_) ? static_cast<int>(std::ceil((grid_min_x_ - (req_min_x - margin)) / res)) : 0;
+      const int shift_y  = (req_min_y - pad < grid_min_y_) ? static_cast<int>(std::ceil((grid_min_y_ - (req_min_y - margin)) / res)) : 0;
+      const int extra_x  = (req_max_x + pad >= cur_max_x) ? static_cast<int>(std::ceil(((req_max_x + margin) - cur_max_x) / res)) : 0;
+      const int extra_y  = (req_max_y + pad >= cur_max_y) ? static_cast<int>(std::ceil(((req_max_y + margin) - cur_max_y) / res)) : 0;
 
-      if (width <= 0 || height <= 0) return grid;
+      const int new_w = grid_width_ + shift_x + extra_x;
+      const int new_h = grid_height_ + shift_y + extra_y;
+      std::vector<float> new_map(static_cast<size_t>(new_w) * static_cast<size_t>(new_h), 0.0f);
 
-      std::vector<double> log_odds_map(static_cast<size_t>(width) * height, 0.0);
-      std::vector<std::pair<int, int>> ray_cells;
+      for (int y = 0; y < grid_height_; ++y) {
+        const float* src = &log_odds_map_[static_cast<size_t>(y) * static_cast<size_t>(grid_width_)];
+        float* dst       = &new_map[static_cast<size_t>(y + shift_y) * static_cast<size_t>(new_w) + static_cast<size_t>(shift_x)];
+        std::copy(src, src + grid_width_, dst);
+      }
 
-      for (size_t i = 0; i < transformed_clouds.size(); ++i) {
-        const auto& cloud  = transformed_clouds[i];
-        const auto& origin = frame_origins[i];
+      grid_min_x_ -= static_cast<float>(shift_x) * res;
+      grid_min_y_ -= static_cast<float>(shift_y) * res;
+      grid_width_   = new_w;
+      grid_height_  = new_h;
+      log_odds_map_ = std::move(new_map);
+    }
 
-        int origin_x = static_cast<int>(std::floor((origin.x() - min_x) / cfg_.grid_resolution));
-        int origin_y = static_cast<int>(std::floor((origin.y() - min_y) / cfg_.grid_resolution));
+    void integrate2DKeyframe(const pcl::PointCloud<pcl::PointXYZ>& cloud, const Eigen::Vector3d& origin) {
+      if (grid_width_ <= 0 || grid_height_ <= 0) return;
 
-        for (const auto& pt : cloud->points) {
-          if (pt.z < cfg_.z_min_filter || pt.z > cfg_.z_max_filter) continue;
+      const float inv_res = static_cast<float>(1.0 / std::max(1e-3, cfg_.grid_resolution));
+      const float l_free  = static_cast<float>(cfg_.l_free);
+      const float l_occ   = static_cast<float>(cfg_.l_occ);
+      const float l_min   = static_cast<float>(cfg_.l_min);
+      const float l_max   = static_cast<float>(cfg_.l_max);
 
-          int pt_x = static_cast<int>(std::floor((pt.x - min_x) / cfg_.grid_resolution));
-          int pt_y = static_cast<int>(std::floor((pt.y - min_y) / cfg_.grid_resolution));
+      const int ox = static_cast<int>(std::floor((static_cast<float>(origin.x()) - grid_min_x_) * inv_res));
+      const int oy = static_cast<int>(std::floor((static_cast<float>(origin.y()) - grid_min_y_) * inv_res));
 
-          if (pt_x < 0 || pt_x >= width || pt_y < 0 || pt_y >= height) continue;
+      // Deduplicate 2D hit cells per keyframe (avoids 10x redundant raycasts on vertical walls)
+      std::unordered_set<uint64_t> unique_hits;
+      unique_hits.reserve(std::min<size_t>(cloud.size(), 2048));
 
-          ray_cells.clear();
-          bresenhamRay(origin_x, origin_y, pt_x, pt_y, ray_cells);
+      for (const auto& pt : cloud.points) {
+        if (pt.z < cfg_.z_min_filter || pt.z > cfg_.z_max_filter) continue;
+        int px = static_cast<int>(std::floor((pt.x - grid_min_x_) * inv_res));
+        int py = static_cast<int>(std::floor((pt.y - grid_min_y_) * inv_res));
+        if (px < 0 || px >= grid_width_ || py < 0 || py >= grid_height_) continue;
 
-          for (size_t j = 0; j + 1 < ray_cells.size(); ++j) {
-            int cx = ray_cells[j].first;
-            int cy = ray_cells[j].second;
-            if (cx >= 0 && cx < width && cy >= 0 && cy < height) {
-              int idx           = cy * width + cx;
-              log_odds_map[idx] = std::max(log_odds_map[idx] + cfg_.l_free, cfg_.l_min);
-            }
+        uint64_t cell_key = (static_cast<uint64_t>(static_cast<uint32_t>(px)) << 32) | static_cast<uint32_t>(py);
+        if (!unique_hits.insert(cell_key).second) continue;
+
+        // Inline Bresenham raycast (zero heap allocations)
+        int dx  = std::abs(px - ox);
+        int dy  = std::abs(py - oy);
+        int sx  = (ox < px) ? 1 : -1;
+        int sy  = (oy < py) ? 1 : -1;
+        int err = dx - dy;
+        int x   = ox;
+        int y   = oy;
+
+        while (x != px || y != py) {
+          if (x >= 0 && x < grid_width_ && y >= 0 && y < grid_height_) {
+            size_t idx         = static_cast<size_t>(y) * static_cast<size_t>(grid_width_) + static_cast<size_t>(x);
+            log_odds_map_[idx] = std::max(log_odds_map_[idx] + l_free, l_min);
           }
-
-          int end_idx           = pt_y * width + pt_x;
-          log_odds_map[end_idx] = std::min(log_odds_map[end_idx] + cfg_.l_occ, cfg_.l_max);
+          int e2 = 2 * err;
+          if (e2 > -dy) {
+            err -= dy;
+            x += sx;
+          }
+          if (e2 < dx) {
+            err += dx;
+            y += sy;
+          }
         }
+
+        size_t end_idx         = static_cast<size_t>(py) * static_cast<size_t>(grid_width_) + static_cast<size_t>(px);
+        log_odds_map_[end_idx] = std::min(log_odds_map_[end_idx] + l_occ, l_max);
       }
+    }
+
+    grid_map_data_t export2DGridMap() const {
+      grid_map_data_t grid;
+      if (grid_width_ <= 0 || grid_height_ <= 0 || log_odds_map_.empty()) return grid;
 
       grid.resolution = cfg_.grid_resolution;
-      grid.width      = width;
-      grid.height     = height;
-      grid.origin_x   = min_x;
-      grid.origin_y   = min_y;
+      grid.width      = grid_width_;
+      grid.height     = grid_height_;
+      grid.origin_x   = grid_min_x_;
+      grid.origin_y   = grid_min_y_;
       grid.origin_z   = 0.0;
-      grid.data.resize(log_odds_map.size());
+      grid.data.resize(log_odds_map_.size());
 
-      for (size_t i = 0; i < log_odds_map.size(); ++i) {
-        double l = log_odds_map[i];
-        if (std::abs(l) < 1e-5) {
+      for (size_t i = 0; i < log_odds_map_.size(); ++i) {
+        float l = log_odds_map_[i];
+        if (std::abs(l) < 1e-5f) {
           grid.data[i] = -1;
         } else {
-          double prob  = 1.0 / (1.0 + std::exp(-l));
-          int val      = static_cast<int>(prob * 100.0);
+          float prob   = 1.0f / (1.0f + std::exp(-l));
+          int val      = static_cast<int>(prob * 100.0f);
           grid.data[i] = static_cast<int8_t>(std::clamp(val, 0, 100));
         }
       }
-
       return grid;
     }
   };

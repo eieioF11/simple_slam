@@ -33,6 +33,9 @@ namespace simple_slam {
       max_range_         = param<double>("lio.max_range", 50.0);
       stamp_is_scan_end_ = param<bool>("lio.stamp_is_scan_end", false);
       double pub_rate    = param<double>("lio.local_map.publish_rate", 1.0);
+      if (pub_rate <= 0.0) {
+        pub_rate = 1.0;
+      }
 
       lio_config_t cfg;
       std::string factor_type_str = param<std::string>("lio.factor_type", "point_to_plane");
@@ -44,8 +47,10 @@ namespace simple_slam {
       cfg.vgicp_num_neighbors   = param<int>("lio.vgicp.num_neighbors", 10);
       cfg.vgicp_lru_horizon     = param<int>("lio.vgicp.lru_horizon", 100);
       cfg.vgicp_lru_clear_cycle = param<int>("lio.vgicp.lru_clear_cycle", 10);
+      cfg.vgicp_search_offsets  = param<int>("lio.vgicp.search_offsets", 7);
 
       cfg.max_correspondences  = param<int>("lio.max_correspondences", 400);
+      cfg.min_correspondences  = param<int>("lio.min_correspondences", 20);
       cfg.num_threads          = param<int>("lio.num_threads", 4);
       cfg.opt_outer_iterations = param<int>("lio.opt_outer_iterations", 4);
       cfg.max_plane_dist       = param<double>("lio.max_plane_dist", 1.0);
@@ -54,6 +59,8 @@ namespace simple_slam {
 
       cfg.kf_min_trans          = param<double>("lio.keyframe.min_trans", 0.5);
       cfg.kf_min_rot            = param<double>("lio.keyframe.min_rot", 0.3);
+      cfg.map_update_min_trans  = param<double>("lio.local_map.update_min_trans", 0.3);
+      cfg.map_update_min_rot    = param<double>("lio.local_map.update_min_rot", 0.15);
       cfg.local_map_window_size = static_cast<size_t>(param<int>("lio.local_map.window_size", 20));
 
       cfg.imu_acc_scale    = param<double>("lio.imu_acc_scale", 1.0);
@@ -66,7 +73,17 @@ namespace simple_slam {
       cfg.acc_bias_rw    = param<double>("lio.imu.acc_bias_rw", 0.005);
       cfg.gyro_bias_rw   = param<double>("lio.imu.gyro_bias_rw", 0.0005);
       cfg.lidar_pt_sigma = param<double>("lio.lidar_point_sigma", 0.02);
-      cfg.vgicp_sigma    = param<double>("lio.vgicp.sigma", 0.05);
+      cfg.vgicp_sigma    = param<double>("lio.vgicp.sigma", 0.5);
+
+      cfg.max_acc_bias               = param<double>("lio.max_acc_bias", 3.0);
+      cfg.max_gyro_bias              = param<double>("lio.max_gyro_bias", 0.5);
+      cfg.max_pose_jump_trans        = param<double>("lio.max_pose_jump_trans", 1.5);
+      cfg.max_pose_jump_rot          = param<double>("lio.max_pose_jump_rot", 0.8);
+      cfg.max_velocity               = param<double>("lio.max_velocity", 30.0);
+      cfg.enable_zupt                = param<bool>("lio.enable_zupt", true);
+      cfg.enable_degeneracy_handling = param<bool>("lio.enable_degeneracy_handling", true);
+      cfg.degeneracy_thresh_trans    = param<double>("lio.degeneracy_thresh_trans", 5000.0);
+      cfg.degeneracy_thresh_rot      = param<double>("lio.degeneracy_thresh_rot", 2000.0);
 
       std::vector<double> ext = param<std::vector<double>>("lio.T_lidar_imu", {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0});
       if (ext.size() == 7) {
@@ -91,6 +108,7 @@ namespace simple_slam {
                                                                             std::bind(&LioOdometry::cloudCallback, this, std::placeholders::_1));
 
       timer_ = this->create_wall_timer(1s * (1.0 / pub_rate), [this]() {
+        if (map_pub_->get_subscription_count() == 0) return;
         auto local_map = core_->getLocalMap();
         if (local_map && !local_map->empty()) {
           sensor_msgs::msg::PointCloud2 map_msg;
@@ -134,7 +152,7 @@ namespace simple_slam {
     }
 
     void cloudCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
-      double scan_duration = 0.1;
+      double scan_duration = 0.0;
       auto raw_pts         = parsePointCloud(msg, scan_duration);
       if (raw_pts.empty()) return;
 
@@ -148,13 +166,17 @@ namespace simple_slam {
 
     void handleOutputs(const std::vector<lio_output_t>& outputs) {
       for (const auto& out : outputs) {
+        if (!out.warning_msg.empty()) {
+          RCLCPP_WARN(this->get_logger(), "%s", out.warning_msg.c_str());
+        }
         if (out.is_init) {
           RCLCPP_INFO(this->get_logger(), "Tightly-Coupled LIO Initialized! Roll=%.3f, Pitch=%.3f, |acc|=%.3f", out.init_roll, out.init_pitch,
                       out.init_acc);
         } else if (++log_count_ % 10 == 0) {
           auto ypr = out.pose.rotation().ypr();
-          RCLCPP_INFO(this->get_logger(), "Pos=(%.2f, %.2f, %.2f), YPR=(%.2f, %.2f, %.2f), |v|=%.2f, imu_dt=%.3f, corresp=%d", out.pose.x(),
-                      out.pose.y(), out.pose.z(), ypr(0), ypr(1), ypr(2), out.velocity.norm(), out.imu_dt, out.corresp_count);
+          RCLCPP_INFO(this->get_logger(), "Pos=(%.2f, %.2f, %.2f), YPR=(%.2f, %.2f, %.2f), |v|=%.2f, imu_dt=%.3f, corresp=%d%s%s%s", out.pose.x(),
+                      out.pose.y(), out.pose.z(), ypr(0), ypr(1), ypr(2), out.velocity.norm(), out.imu_dt, out.corresp_count,
+                      out.is_degenerate ? " [DEG]" : "", out.is_stationary ? " [ZUPT]" : "", out.used_fallback ? " [FALLBACK]" : "");
         }
         publishOutputs(fromSec(out.stamp), out);
       }
@@ -177,6 +199,12 @@ namespace simple_slam {
           t_type = f.datatype;
           t_name = f.name;
         }
+      }
+
+      if (x_off < 0 || y_off < 0 || z_off < 0) {
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000, "PointCloud2 missing x/y/z fields; ignoring scan.");
+        scan_duration = 0.0;
+        return {};
       }
 
       const size_t num_pts = msg->width * msg->height;
@@ -227,9 +255,10 @@ namespace simple_slam {
         pts.push_back({Eigen::Vector3f(x, y, z), t_val});
       }
 
-      scan_duration = (t_off >= 0 && max_t > min_t && (max_t - min_t) < 0.5) ? (max_t - min_t) : 0.1;
+      const bool has_valid_point_time = (t_off >= 0 && max_t > min_t && (max_t - min_t) < 0.5);
+      scan_duration                   = has_valid_point_time ? (max_t - min_t) : 0.0;
       for (auto& pt : pts) {
-        pt.rel_time = (t_off >= 0 && max_t > min_t) ? (pt.rel_time - min_t) : 0.0;
+        pt.rel_time = has_valid_point_time ? (pt.rel_time - min_t) : 0.0;
       }
       return pts;
     }

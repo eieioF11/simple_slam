@@ -1,7 +1,7 @@
 /**:
   ros__parameters:
     scan_matcher:
-      map_frame_id: "map" # [string] マップ座標系のフレームID
+      odom_frame_id: "odom" # [string] オドメトリ座標系のフレームID
       base_frame_id: "base_link" # [string] ベース座標系のフレームID
       type: 3 # [int] 0: ICP, 1: NDT, 2: GICP, 3: SGICP
       storage_map:

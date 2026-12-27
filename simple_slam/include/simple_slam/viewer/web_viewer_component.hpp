@@ -1007,6 +1007,7 @@ namespace simple_slam {
     }
 
     void localMapCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
+      if (server_->clientCount() == 0) return;
       Eigen::Matrix4f map_to_odom = lookupMapToOdom();
       auto xyz                    = extractPoints(msg, max_local_points_, &map_to_odom);
       uint32_t pt_count           = static_cast<uint32_t>(xyz.size() / 3);
@@ -1016,6 +1017,7 @@ namespace simple_slam {
     }
 
     void currentCloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
+      if (server_->clientCount() == 0) return;
       auto now = std::chrono::steady_clock::now();
       if (current_cloud_min_period_ > 0.0 && last_current_cloud_time_.time_since_epoch().count() > 0) {
         double elapsed = std::chrono::duration<double>(now - last_current_cloud_time_).count();
@@ -1083,6 +1085,7 @@ namespace simple_slam {
     }
 
     void publishPoseAndStats() {
+      if (server_->clientCount() == 0) return;
       Eigen::Matrix4f map_to_odom = lookupMapToOdom();
 
       bool has_pose               = false;

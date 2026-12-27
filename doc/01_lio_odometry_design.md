@@ -366,14 +366,16 @@ NODE -> OUT : publish scan_matcher/local_map
 | `lio.vgicp.voxel_size` | `double` | `0.5` | VGICP 用 `GaussianVoxelMap` の解像度 [m] |
 | `lio.vgicp.num_neighbors` | `int` | `10` | VGICP 共分散推定の近傍点数 |
 | `lio.vgicp.lru_horizon` / `lru_clear_cycle` | `int` | `100` / `10` | VGICP ボクセルの LRU 破棄設定 |
-| `lio.vgicp.sigma` | `double` | `0.05` | VGICP ファクターのノイズ標準偏差 |
-| `lio.max_correspondences` | `int` | `400` | 最適化に使用する最大対応点数 |
+| `lio.vgicp.search_offsets` | `int` | `7` | VGICP 近傍ボクセル探索数（`1`: 自ボクセルのみ / `7`: +6隣接 / `27`: 3×3×3） |
+| `lio.vgicp.sigma` | `double` | `0.5` | VGICP ファクターのノイズ標準偏差（正規化共分散基準） |
+| `lio.max_correspondences` / `min_correspondences` | `int` | `400` / `20` | 最適化に使用する最大対応点数 / 正常判定の最小対応点数 |
 | `lio.num_threads` | `int` | `4` | OpenMP 並列スレッド数 |
 | `lio.opt_outer_iterations` | `int` | `4` | 対応点再探索を含む外側最適化の最大反復数 |
 | `lio.max_plane_dist` | `double` | `1.0` | 対応点探索の最大許容距離 [m] |
 | `lio.plane_fit_thresh` | `double` | `0.15` | PointToPlane 平面フィッティング残差閾値 [m] |
-| `lio.enable_deskew` | `bool` | `true` | IMU ジャイロによる点群歪み補正の有効化 |
+| `lio.enable_deskew` | `bool` | `true` | IMU ジャイロ・速度による点群歪み補正の有効化 |
 | `lio.keyframe.min_trans` / `min_rot` | `double` | `0.5` / `0.3` | キーフレーム生成閾値（並進 [m] / 回転 [rad]） |
+| `lio.local_map.update_min_trans` / `update_min_rot` | `double` | `0.3` / `0.15` | ローカルマップ更新閾値（キーフレーム出力とは独立） |
 | `lio.local_map.window_size` | `int` | `20` | PointToPlane モードのキーフレーム保持数 |
 | `lio.imu_acc_scale` / `imu_gyro_scale` | `double` | `1.0` / `1.0` | IMU 加速度・角速度のスケール係数（Mid-360 など g 単位出力は `9.81`） |
 | `lio.gravity` | `double` | `9.81` | 重力加速度 [m/s²] |
@@ -381,4 +383,10 @@ NODE -> OUT : publish scan_matcher/local_map
 | `lio.imu.acc_noise` / `gyro_noise` | `double` | `0.15` / `0.02` | IMU 計測ノイズ標準偏差 |
 | `lio.imu.acc_bias_rw` / `gyro_bias_rw` | `double` | `0.005` / `0.0005` | IMU バイアスランダムウォーク標準偏差 |
 | `lio.lidar_point_sigma` | `double` | `0.02` | PointToPlane ファクターのノイズ標準偏差 |
+| `lio.max_acc_bias` / `max_gyro_bias` | `double` | `3.0` / `0.5` | IMU バイアス暴走防止の上限クランプ（[m/s²] / [rad/s]） |
+| `lio.max_pose_jump_trans` / `max_pose_jump_rot` | `double` | `1.5` / `0.8` | 予測姿勢からの異常ジャンプ棄却閾値（[m] / [rad]） |
+| `lio.max_velocity` | `double` | `30.0` | 異常速度ガード上限 [m/s] |
+| `lio.enable_zupt` | `bool` | `true` | 静止検知時のゼロ速度拘束（ZUPT）有効化 |
+| `lio.enable_degeneracy_handling` | `bool` | `true` | 退化シーン検知と退化軸選択的正則化の有効化 |
+| `lio.degeneracy_thresh_trans` / `degeneracy_thresh_rot` | `double` | `5000.0` / `2000.0` | 並進・回転情報行列の最小固有値退化判定閾値 |
 | `lio.T_lidar_imu` | `double[7]` | `[0,0,0,0,0,0,1]` | LiDAR→IMU 外部パラメータ `[tx, ty, tz, qx, qy, qz, qw]` |

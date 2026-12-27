@@ -33,9 +33,12 @@ namespace simple_slam {
         : ext_rclcpp::ExtensionNode("scan_matcher", name_space, options) {
       RCLCPP_INFO(this->get_logger(), "Starting Scan Matcher Node...");
 
-      map_frame_id_              = param<std::string>("scan_matcher.map_frame_id", "map");
+      odom_frame_id_             = param<std::string>("scan_matcher.odom_frame_id", "odom");
       base_frame_id_             = param<std::string>("scan_matcher.base_frame_id", "base_link");
       double smap_publish_rate   = param<double>("scan_matcher.storage_map.publish_rate", 1.0);
+      if (smap_publish_rate <= 0.0) {
+        smap_publish_rate = 1.0;
+      }
 
       scan_matcher_config_t cfg;
       cfg.voxel_grid_size   = param<double>("scan_matcher.voxel_grid.size", 0.2);
@@ -81,9 +84,9 @@ namespace simple_slam {
       map_pub_           = this->create_publisher<sensor_msgs::msg::PointCloud2>("scan_matcher/local_map", rclcpp::QoS(1));
       keyframe_odom_pub_ = this->create_publisher<nav_msgs::msg::Odometry>("scan_matcher/keyframe_odom", rclcpp::QoS(10));
 
-      cloud_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>("in_points", rclcpp::QoS(10),
+      cloud_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>("in_points", rclcpp::SensorDataQoS(),
                                                                             std::bind(&ScanMatcher::cloudCallback, this, std::placeholders::_1));
-      scan_sub_  = this->create_subscription<sensor_msgs::msg::LaserScan>("in_scan", rclcpp::QoS(10),
+      scan_sub_  = this->create_subscription<sensor_msgs::msg::LaserScan>("in_scan", rclcpp::SensorDataQoS(),
                                                                           std::bind(&ScanMatcher::scanCallback, this, std::placeholders::_1));
 
       timer_ = this->create_wall_timer(1s * (1.0 / smap_publish_rate), [this]() {
@@ -91,7 +94,7 @@ namespace simple_slam {
         if (local_map && !local_map->empty()) {
           sensor_msgs::msg::PointCloud2 map_msg;
           pcl::toROSMsg(*local_map, map_msg);
-          map_msg.header.frame_id = map_frame_id_;
+          map_msg.header.frame_id = odom_frame_id_;
           map_msg.header.stamp    = this->now();
           map_pub_->publish(map_msg);
         }
@@ -99,8 +102,9 @@ namespace simple_slam {
     }
 
   private:
-    std::string map_frame_id_;
+    std::string odom_frame_id_;
     std::string base_frame_id_;
+    int keyframe_id_counter_ = 0;
 
     std::unique_ptr<ScanMatcherCore> core_;
     std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
@@ -143,20 +147,20 @@ namespace simple_slam {
       if (res.aligned_cloud && !res.aligned_cloud->empty()) {
         sensor_msgs::msg::PointCloud2 out_msg;
         pcl::toROSMsg(*res.aligned_cloud, out_msg);
-        out_msg.header.frame_id = map_frame_id_;
+        out_msg.header.frame_id = odom_frame_id_;
         out_msg.header.stamp    = msg->header.stamp;
         out_cloud_pub_->publish(out_msg);
       }
 
       if (res.is_keyframe) {
-        publishKeyframeOdom(msg->header.stamp, res.pose);
+        publishKeyframeOdom(msg->header.stamp, res.pose, res.success);
       }
     }
 
     void publishTf(const rclcpp::Time& stamp, const Eigen::Matrix4d& pose) {
       geometry_msgs::msg::TransformStamped t;
       t.header.stamp    = stamp;
-      t.header.frame_id = map_frame_id_;
+      t.header.frame_id = odom_frame_id_;
       t.child_frame_id  = base_frame_id_;
 
       t.transform.translation.x = pose(0, 3);
@@ -173,11 +177,11 @@ namespace simple_slam {
       tf_broadcaster_->sendTransform(t);
     }
 
-    void publishKeyframeOdom(const rclcpp::Time& stamp, const Eigen::Matrix4d& pose) {
+    void publishKeyframeOdom(const rclcpp::Time& stamp, const Eigen::Matrix4d& pose, bool is_valid) {
       nav_msgs::msg::Odometry odom_msg;
       odom_msg.header.stamp    = stamp;
-      odom_msg.header.frame_id = map_frame_id_;
-      odom_msg.child_frame_id  = base_frame_id_;
+      odom_msg.header.frame_id = odom_frame_id_;
+      odom_msg.child_frame_id  = std::to_string(keyframe_id_counter_++);
 
       odom_msg.pose.pose.position.x = pose(0, 3);
       odom_msg.pose.pose.position.y = pose(1, 3);
@@ -189,6 +193,7 @@ namespace simple_slam {
       odom_msg.pose.pose.orientation.y = q.y();
       odom_msg.pose.pose.orientation.z = q.z();
       odom_msg.pose.pose.orientation.w = q.w();
+      odom_msg.pose.covariance[0]      = is_valid ? 0.0 : 9999.0;
 
       keyframe_odom_pub_->publish(odom_msg);
     }

@@ -25,7 +25,7 @@ package "ScanMatcherCore (ROS-Independent Core)" {
 }
 
 package "ROS 2 Outputs" {
-  queue "TF\nmap -> base_link" as out_tf
+  queue "TF\nodom -> base_link" as out_tf
   queue "scan_matcher/out_points\n(PointCloud2)" as out_pc
   queue "scan_matcher/keyframe_odom\n(Odometry)" as out_kf
   queue "scan_matcher/local_map\n(PointCloud2)" as out_lmap

@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <deque>
+#include <exception>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -78,7 +80,8 @@ namespace simple_slam {
 
       prior_noise_        = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 1e-6, 1e-6, 1e-6, 1e-4, 1e-4, 1e-4).finished());
       odom_noise_         = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 2e-2, 2e-2, 2e-2, 5e-2, 5e-2, 1e-1).finished());
-      loop_noise_         = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 2e-2, 2e-2, 2e-2, 2e-2, 2e-2, 2e-2).finished());
+      auto base_loop      = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 2e-2, 2e-2, 2e-2, 2e-2, 2e-2, 2e-2).finished());
+      loop_noise_         = gtsam::noiseModel::Robust::Create(gtsam::noiseModel::mEstimator::DCS::Create(1.0), base_loop);
       invalid_odom_noise_ = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 10.0, 10.0, 10.0, 10.0, 10.0, 10.0).finished());
 
       if (cfg_.use_imu) {
@@ -107,11 +110,18 @@ namespace simple_slam {
       scaled.acc *= cfg_.imu_acc_scale;
       scaled.gyro *= cfg_.imu_gyro_scale;
       imu_buffer_.push_back(scaled);
+      if (imu_buffer_.size() > 2000) {
+        imu_buffer_.pop_front();
+      }
     }
 
     pose_graph_result_t addOdometry(int kf_id, double timestamp, const gtsam::Pose3& raw_pose, bool is_odom_valid) {
       std::lock_guard<std::mutex> lock(mtx_);
       pose_graph_result_t result;
+
+      if (!raw_pose.matrix().allFinite() || current_estimate_.exists(X(kf_id))) {
+        return result;
+      }
 
       gtsam::Pose3 current_pose = raw_pose;
       auto current_odom_noise   = is_odom_valid ? odom_noise_ : invalid_odom_noise_;
@@ -221,12 +231,15 @@ namespace simple_slam {
         }
       }
 
+      // Normal sequential odometry append only needs 1 extra iSAM2 update (saves CPU)
+      if (!updateIsam2Locked(1)) {
+        return result;
+      }
+
       last_kf_id_ = kf_id;
       last_pose_  = current_pose;
 
-      updateIsam2Locked();
-
-      if (cfg_.use_imu) {
+      if (cfg_.use_imu && current_estimate_.exists(V(kf_id)) && current_estimate_.exists(B(kf_id))) {
         prev_velocity_ = current_estimate_.at<gtsam::Vector3>(V(kf_id));
         prev_bias_     = current_estimate_.at<gtsam::imuBias::ConstantBias>(B(kf_id));
         imu_preintegrated_->resetIntegrationAndSetBias(prev_bias_);
@@ -246,7 +259,7 @@ namespace simple_slam {
       std::lock_guard<std::mutex> lock(mtx_);
       pose_graph_result_t result;
 
-      if (target_id >= current_id) {
+      if (target_id >= current_id || !relative_pose.matrix().allFinite()) {
         return result;
       }
 
@@ -257,7 +270,10 @@ namespace simple_slam {
 
       graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(X(target_id), X(current_id), relative_pose, loop_noise_));
 
-      updateIsam2Locked();
+      const int loop_updates = std::clamp(cfg_.isam2_update_num, 1, 10);
+      if (!updateIsam2Locked(loop_updates)) {
+        return result;
+      }
 
       if (last_kf_id_ != -1 && current_estimate_.exists(X(last_kf_id_))) {
         map_to_odom_transform_ = current_estimate_.at<gtsam::Pose3>(X(last_kf_id_)) * last_pose_.inverse();
@@ -301,14 +317,21 @@ namespace simple_slam {
     gtsam::noiseModel::Isotropic::shared_ptr bias_rw_noise_;
     gtsam::noiseModel::Isotropic::shared_ptr zero_vel_noise_;
 
-    void updateIsam2Locked() {
-      isam2_->update(graph_, initial_estimate_);
-      for (int i = 0; i < cfg_.isam2_update_num; ++i) {
-        isam2_->update();
+    bool updateIsam2Locked(int extra_updates) {
+      try {
+        isam2_->update(graph_, initial_estimate_);
+        for (int i = 0; i < extra_updates; ++i) {
+          isam2_->update();
+        }
+        graph_.resize(0);
+        initial_estimate_.clear();
+        current_estimate_ = isam2_->calculateEstimate();
+        return true;
+      } catch (const std::exception&) {
+        graph_.resize(0);
+        initial_estimate_.clear();
+        return false;
       }
-      graph_.resize(0);
-      initial_estimate_.clear();
-      current_estimate_ = isam2_->calculateEstimate();
     }
 
     std::map<int, gtsam::Pose3> collectOptimizedPosesLocked() const {

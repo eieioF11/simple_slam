@@ -43,11 +43,13 @@ namespace simple_slam {
     std::string sgicp_reg_type      = "GICP";
 
     int min_loop_interval        = 20;
+    int reject_cooldown_frames   = 3;
     int target_submap_radius     = 5;
     int source_submap_past       = 2;
     double fine_max_corr_dist    = 2.0;
     double inlier_dist_thresh    = 1.0;
     double min_inlier_ratio      = 0.30;
+    int min_inlier_count         = 30;
     double max_z_diff            = 3.0;
   };
 
@@ -119,7 +121,19 @@ namespace simple_slam {
     loop_closure_config_t cfg_;
     std::vector<loop_keyframe_t> keyframes_;
     std::mutex mtx_;
-    int last_matched_current_id_ = -1;
+    int last_matched_current_id_  = -1;
+    int last_attempt_current_id_  = -1;
+
+    pcl::PointCloud<pcl::PointXYZ>::Ptr downsampleCloud(const pcl::PointCloud<pcl::PointXYZ>::Ptr& in) const {
+      pcl::PointCloud<pcl::PointXYZ>::Ptr out(new pcl::PointCloud<pcl::PointXYZ>);
+      if (!in || in->empty()) return out;
+      pcl::VoxelGrid<pcl::PointXYZ> vg;
+      const float leaf = static_cast<float>(std::max(0.05, cfg_.voxel_size));
+      vg.setLeafSize(leaf, leaf, leaf);
+      vg.setInputCloud(in);
+      vg.filter(*out);
+      return out;
+    }
 
     loop_closure_result_t verifyLoopClosureLocked(int target_id, const loop_keyframe_t& current_kf) {
       loop_closure_result_t result;
@@ -127,6 +141,10 @@ namespace simple_slam {
       if (last_matched_current_id_ != -1 && current_kf.id - last_matched_current_id_ < cfg_.min_loop_interval) {
         return result;
       }
+      if (last_attempt_current_id_ != -1 && current_kf.id - last_attempt_current_id_ < cfg_.reject_cooldown_frames) {
+        return result;
+      }
+      last_attempt_current_id_ = current_kf.id;
 
       auto target_it =
           std::find_if(keyframes_.begin(), keyframes_.end(), [target_id](const loop_keyframe_t& k) { return k.id == target_id; });
@@ -140,8 +158,9 @@ namespace simple_slam {
       for (int i = t_start; i <= t_end; ++i) {
         *target_world += *keyframes_[i].cloud;
       }
+      auto target_world_ds = downsampleCloud(target_world);
       pcl::PointCloud<pcl::PointXYZ>::Ptr target_cloud(new pcl::PointCloud<pcl::PointXYZ>);
-      pcl::transformPointCloud(*target_world, *target_cloud, target_it->pose.inverse().cast<float>());
+      pcl::transformPointCloud(*target_world_ds, *target_cloud, target_it->pose.inverse().cast<float>());
 
       int cur_idx = static_cast<int>(keyframes_.size()) - 1;
       int s_start = std::max(0, cur_idx - cfg_.source_submap_past);
@@ -149,10 +168,12 @@ namespace simple_slam {
       for (int i = s_start; i <= cur_idx; ++i) {
         *source_world += *keyframes_[i].cloud;
       }
+      auto source_world_ds = downsampleCloud(source_world);
       pcl::PointCloud<pcl::PointXYZ>::Ptr source_cloud(new pcl::PointCloud<pcl::PointXYZ>);
-      pcl::transformPointCloud(*source_world, *source_cloud, current_kf.pose.inverse().cast<float>());
+      pcl::transformPointCloud(*source_world_ds, *source_cloud, current_kf.pose.inverse().cast<float>());
 
-      if (target_cloud->empty() || source_cloud->empty()) {
+      if (target_cloud->size() < static_cast<size_t>(cfg_.min_inlier_count) ||
+          source_cloud->size() < static_cast<size_t>(cfg_.min_inlier_count)) {
         return result;
       }
 
@@ -161,17 +182,26 @@ namespace simple_slam {
 
       pcl::PointCloud<pcl::PointXYZ> aligned_cloud;
       Eigen::Matrix4d relative_pose = initial_guess;
+      bool converged                = false;
 
 #ifdef USE_SMALL_GICP
+      const std::string reg_type = (cfg_.sgicp_reg_type == "VGICP" || cfg_.sgicp_reg_type == "vgicp") ? "VGICP" : "GICP";
+
       small_gicp::RegistrationPCL<pcl::PointXYZ, pcl::PointXYZ> coarse;
       coarse.setInputTarget(target_cloud);
       coarse.setInputSource(source_cloud);
-      coarse.setMaximumIterations(cfg_.gicp_max_iterations);
+      coarse.setMaximumIterations(std::min(cfg_.gicp_max_iterations, 30));
       coarse.setNumThreads(cfg_.sgicp_num_threads);
       coarse.setCorrespondenceRandomness(cfg_.sgicp_correspondence_random);
       coarse.setMaxCorrespondenceDistance(cfg_.search_radius);
-      coarse.setRegistrationType("GICP");
+      coarse.setVoxelResolution(cfg_.sgicp_voxel_resolution);
+      coarse.setRegistrationType(reg_type);
       coarse.align(aligned_cloud, initial_guess.cast<float>());
+
+      Eigen::Matrix4f coarse_tf = coarse.getFinalTransformation();
+      if (!coarse.hasConverged() || !coarse_tf.allFinite()) {
+        return result;
+      }
 
       small_gicp::RegistrationPCL<pcl::PointXYZ, pcl::PointXYZ> fine;
       fine.setInputTarget(target_cloud);
@@ -180,9 +210,13 @@ namespace simple_slam {
       fine.setNumThreads(cfg_.sgicp_num_threads);
       fine.setCorrespondenceRandomness(cfg_.sgicp_correspondence_random);
       fine.setMaxCorrespondenceDistance(cfg_.fine_max_corr_dist);
-      fine.setRegistrationType("GICP");
-      fine.align(aligned_cloud, coarse.getFinalTransformation());
-      relative_pose = fine.getFinalTransformation().cast<double>();
+      fine.setVoxelResolution(cfg_.sgicp_voxel_resolution);
+      fine.setRegistrationType(reg_type);
+      fine.align(aligned_cloud, coarse_tf);
+
+      Eigen::Matrix4f fine_tf = fine.getFinalTransformation();
+      converged               = fine.hasConverged() && fine_tf.allFinite();
+      relative_pose           = fine_tf.cast<double>();
 #else
       pcl::GeneralizedIterativeClosestPoint<pcl::PointXYZ, pcl::PointXYZ> gicp;
       gicp.setInputTarget(target_cloud);
@@ -190,8 +224,14 @@ namespace simple_slam {
       gicp.setMaximumIterations(cfg_.gicp_max_iterations);
       gicp.setMaxCorrespondenceDistance(cfg_.search_radius);
       gicp.align(aligned_cloud, initial_guess.cast<float>());
-      relative_pose = gicp.getFinalTransformation().cast<double>();
+      Eigen::Matrix4f gicp_tf = gicp.getFinalTransformation();
+      converged               = gicp.hasConverged() && gicp_tf.allFinite();
+      relative_pose           = gicp_tf.cast<double>();
 #endif
+
+      if (!converged || !relative_pose.allFinite()) {
+        return result;
+      }
 
       pcl::KdTreeFLANN<pcl::PointXYZ> kdtree;
       kdtree.setInputCloud(target_cloud);
@@ -217,12 +257,13 @@ namespace simple_slam {
       result.inlier_ratio  = inlier_ratio;
       result.relative_pose = relative_pose;
 
-      if (inlier_ratio < cfg_.min_inlier_ratio || inlier_rmse > cfg_.fitness_score_thresh) {
+      if (inlier_count < cfg_.min_inlier_count || inlier_ratio < cfg_.min_inlier_ratio || inlier_rmse > cfg_.fitness_score_thresh) {
         result.status = LoopClosureStatus::REJECTED_SCORE;
         return result;
       }
 
-      if (std::abs(relative_pose(2, 3)) > cfg_.max_z_diff) {
+      const double trans_2d = relative_pose.block<2, 1>(0, 3).norm();
+      if (std::abs(relative_pose(2, 3)) > cfg_.max_z_diff || trans_2d > cfg_.search_radius * 1.5) {
         result.status = LoopClosureStatus::REJECTED_Z;
         return result;
       }

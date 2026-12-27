@@ -106,6 +106,11 @@ namespace simple_slam {
         return;
       }
 
+      // Skip invalid/fallback odometry scans so blurred clouds do not pollute the global map
+      if (odom_msg->pose.covariance[0] >= 100.0) {
+        return;
+      }
+
       Eigen::Matrix4d pose = toEigenPose(odom_msg->pose.pose);
       pcl::PointCloud<pcl::PointXYZ>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZ>);
       pcl::fromROSMsg(*cloud_msg, *cloud);

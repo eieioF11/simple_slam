@@ -142,6 +142,7 @@ namespace simple_slam {
       // 初回フレームの処理
       if (local_map_->empty()) {
         *local_map_         = *downsampled_cloud;
+        recent_keyframes_.push_back(downsampled_cloud);
         current_pose_       = Eigen::Matrix4d::Identity();
         previous_pose_      = Eigen::Matrix4d::Identity();
         last_keyframe_pose_ = Eigen::Matrix4d::Identity();

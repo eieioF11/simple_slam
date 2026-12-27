@@ -16,11 +16,11 @@
 
 | 種別 | 名前 | 型 | QoS / 周期 | 内容 |
 | --- | --- | --- | --- | --- |
-| Sub | `in_points` | `sensor_msgs/msg/PointCloud2` | `QoS(10)` | 3D LiDAR 点群入力（`is_2d_mode = false`） |
-| Sub | `in_scan` | `sensor_msgs/msg/LaserScan` | `QoS(10)` | 2D LiDAR スキャン入力（`LaserProjection` で点群化、`is_2d_mode = true`） |
-| TF | `map` → `base_link` | `geometry_msgs/msg/TransformStamped` | スキャンごと | 推定姿勢ブロードキャスト |
-| Pub | `scan_matcher/out_points` | `sensor_msgs/msg/PointCloud2` | `QoS(10)` | マップ座標系へ変換済みのアライン後点群 |
-| Pub | `scan_matcher/keyframe_odom` | `nav_msgs/msg/Odometry` | `QoS(10)` / KF 時 | キーフレーム姿勢 |
+| Sub | `in_points` | `sensor_msgs/msg/PointCloud2` | `SensorDataQoS` | 3D LiDAR 点群入力（`is_2d_mode = false`） |
+| Sub | `in_scan` | `sensor_msgs/msg/LaserScan` | `SensorDataQoS` | 2D LiDAR スキャン入力（`LaserProjection` で点群化、`is_2d_mode = true`） |
+| TF | `odom` → `base_link` | `geometry_msgs/msg/TransformStamped` | スキャンごと | 推定姿勢ブロードキャスト |
+| Pub | `scan_matcher/out_points` | `sensor_msgs/msg/PointCloud2` | `QoS(10)` | オドメトリ座標系へ変換済みのアライン後点群 |
+| Pub | `scan_matcher/keyframe_odom` | `nav_msgs/msg/Odometry` | `QoS(10)` / KF 時 | キーフレーム姿勢（`child_frame_id` に連番 KF ID、`pose.covariance[0]` に有効性フラグ） |
 | Pub | `scan_matcher/local_map` | `sensor_msgs/msg/PointCloud2` | `QoS(1)` / タイマー | スライディングウィンドウ・ローカルマップ |
 
 ---
@@ -57,7 +57,7 @@ package "ScanMatcherCore (ROS-Independent Core)" {
 }
 
 package "ROS 2 Outputs" {
-  queue "TF\nmap -> base_link" as out_tf
+  queue "TF\nodom -> base_link" as out_tf
   queue "scan_matcher/out_points\n(PointCloud2)" as out_pc
   queue "scan_matcher/keyframe_odom\n(Odometry)" as out_kf
   queue "scan_matcher/local_map\n(PointCloud2)" as out_lmap
@@ -175,7 +175,7 @@ stop
 
 | パラメータ名 | 型 | デフォルト値 | 説明 |
 | --- | --- | --- | --- |
-| `scan_matcher.map_frame_id` / `base_frame_id` | `string` | `"map"` / `"base_link"` | マップ / ベースフレーム名 |
+| `scan_matcher.odom_frame_id` / `base_frame_id` | `string` | `"odom"` / `"base_link"` | オドメトリ / ベースフレーム名 |
 | `scan_matcher.type` | `int` | `0` | `0`: ICP, `1`: NDT, `2`: GICP, `3`: SMALL_GICP |
 | `scan_matcher.storage_map.publish_rate` | `double` | `1.0` | ローカルマップ配信周期 [Hz] |
 | `scan_matcher.voxel_grid.size` | `double` | `0.2` | ダウンサンプリング解像度 [m] |

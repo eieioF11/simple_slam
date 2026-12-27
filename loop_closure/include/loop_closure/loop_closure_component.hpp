@@ -80,6 +80,11 @@ namespace simple_slam {
         return;
       }
 
+      // Ignore invalid/fallback odometry frames for loop closure
+      if (odom_msg->pose.covariance[0] >= 100.0) {
+        return;
+      }
+
       Eigen::Matrix4d current_pose = toEigenPose(odom_msg->pose.pose);
 
       pcl::PointCloud<pcl::PointXYZ>::Ptr current_cloud(new pcl::PointCloud<pcl::PointXYZ>);
