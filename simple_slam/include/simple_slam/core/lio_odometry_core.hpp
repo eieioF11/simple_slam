@@ -19,7 +19,9 @@
 #include <pcl/point_types.h>
 
 #include <gtsam/geometry/Pose3.h>
+#include <gtsam/geometry/Unit3.h>
 #include <gtsam/inference/Symbol.h>
+#include <gtsam/navigation/AttitudeFactor.h>
 #include <gtsam/navigation/CombinedImuFactor.h>
 #include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
 #include <gtsam/nonlinear/NonlinearFactor.h>
@@ -96,8 +98,18 @@ namespace simple_slam {
     double max_velocity            = 30.0;
     bool enable_zupt               = true;
     bool enable_degeneracy_handling = true;
-    double degeneracy_thresh_trans = 5000.0;
-    double degeneracy_thresh_rot   = 2000.0;
+    double degeneracy_thresh_trans = 200.0; // [1/m^2] (~0.07m single-frame std dev)
+    double degeneracy_thresh_rot   = 400.0; // [1/rad^2] (~0.05rad single-frame std dev)
+
+    // Continuous soft gravity attitude constraint & sparse-LiDAR near/far sampling
+    bool enable_gravity_attitude    = true;
+    double gravity_attitude_sigma   = 0.08; // [rad] (~4.6 deg)
+    double gravity_align_acc_thresh = 0.60; // [m/s^2] max | |a| - g | to trust gravity direction
+    double near_range_thresh        = 12.0; // [m] near-field boundary for stratified sampling
+    double near_sample_ratio        = 0.60; // fraction of correspondences reserved for near-field
+    double init_max_acc_std         = 0.35; // [m/s^2] wait for robot to settle before initializing
+    double init_max_gyro_norm       = 0.10; // [rad/s]
+    int init_max_wait_scans         = 25;   // max scans (~2.5s) to wait for stationary init
 
     gtsam::Pose3 T_lidar_imu = gtsam::Pose3();
   };
@@ -206,17 +218,20 @@ namespace simple_slam {
       prev_bias_         = gtsam::imuBias::ConstantBias();
       imu_preintegrated_ = std::make_shared<gtsam::PreintegratedCombinedMeasurements>(imu_params, prev_bias_);
 
-      prior_pose_noise_ = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 1e-5, 1e-5, 1e-5, 1e-5, 1e-5, 1e-5).finished());
-      prior_vel_noise_  = gtsam::noiseModel::Isotropic::Sigma(3, 0.05);
-      prior_bias_noise_ = gtsam::noiseModel::Isotropic::Sigma(6, 1e-3);
-      zupt_vel_noise_   = gtsam::noiseModel::Isotropic::Sigma(3, 0.02);
+      prior_pose_noise_  = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 1e-5, 1e-5, 1e-5, 1e-5, 1e-5, 1e-5).finished());
+      prior_vel_noise_   = gtsam::noiseModel::Isotropic::Sigma(3, 0.25);
+      prior_bias_noise_  = gtsam::noiseModel::Isotropic::Sigma(6, 1e-3);
+      zupt_vel_noise_    = gtsam::noiseModel::Isotropic::Sigma(3, 0.02);
       bias_anchor_noise_ = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 1.5, 1.5, 1.5, 0.2, 0.2, 0.2).finished());
 
       auto base_pt_noise = gtsam::noiseModel::Isotropic::Sigma(1, cfg_.lidar_pt_sigma);
-      p2p_robust_noise_  = gtsam::noiseModel::Robust::Create(gtsam::noiseModel::mEstimator::Huber::Create(0.1), base_pt_noise);
+      p2p_robust_noise_  = gtsam::noiseModel::Robust::Create(gtsam::noiseModel::mEstimator::Huber::Create(0.5), base_pt_noise);
 
       auto base_vgicp_noise = gtsam::noiseModel::Isotropic::Sigma(3, cfg_.vgicp_sigma);
       vgicp_robust_noise_   = gtsam::noiseModel::Robust::Create(gtsam::noiseModel::mEstimator::Huber::Create(1.5), base_vgicp_noise);
+
+      auto base_grav_att   = gtsam::noiseModel::Isotropic::Sigma(2, std::max(1e-2, cfg_.gravity_attitude_sigma));
+      gravity_att_noise_   = gtsam::noiseModel::Robust::Create(gtsam::noiseModel::mEstimator::Huber::Create(0.15), base_grav_att);
 
       if (cfg_.factor_type == FactorType::VGICP) {
         voxelmap_                  = std::make_shared<small_gicp::GaussianVoxelMap>(cfg_.vgicp_voxel_size);
@@ -287,10 +302,28 @@ namespace simple_slam {
             }
 
             // Reject all-zero / corrupt IMU stream before initialization
-            Eigen::Vector3d acc_mean = Eigen::Vector3d::Zero();
-            for (const auto& imu : init_imus) acc_mean += imu.acc;
+            Eigen::Vector3d acc_mean  = Eigen::Vector3d::Zero();
+            Eigen::Vector3d gyro_mean = Eigen::Vector3d::Zero();
+            for (const auto& imu : init_imus) {
+              acc_mean += imu.acc;
+              gyro_mean += imu.gyro;
+            }
             acc_mean /= static_cast<double>(init_imus.size());
+            gyro_mean /= static_cast<double>(init_imus.size());
             if (acc_mean.norm() < 1e-3 || !acc_mean.allFinite()) {
+              scan_buffer_.pop_front();
+              continue;
+            }
+
+            // Wait for initial landing bounce / motion to settle before locking gravity & initial bias
+            double acc_var = 0.0;
+            for (const auto& imu : init_imus) {
+              acc_var += (imu.acc - acc_mean).squaredNorm();
+            }
+            const double acc_std = std::sqrt(acc_var / static_cast<double>(init_imus.size()));
+            if ((acc_std > cfg_.init_max_acc_std || gyro_mean.norm() > cfg_.init_max_gyro_norm) &&
+                init_wait_scans_ < cfg_.init_max_wait_scans) {
+              init_wait_scans_++;
               scan_buffer_.pop_front();
               continue;
             }
@@ -395,12 +428,13 @@ namespace simple_slam {
 
     gtsam::SharedNoiseModel prior_pose_noise_, prior_vel_noise_, prior_bias_noise_;
     gtsam::SharedNoiseModel zupt_vel_noise_, bias_anchor_noise_;
-    gtsam::SharedNoiseModel p2p_robust_noise_, vgicp_robust_noise_;
+    gtsam::SharedNoiseModel p2p_robust_noise_, vgicp_robust_noise_, gravity_att_noise_;
 
     bool initialized_      = false;
     bool has_last_imu_     = false;
     double last_scan_time_ = -1.0;
     int frame_count_       = 0;
+    int init_wait_scans_   = 0;
 
     std::mutex data_mtx_;
     std::mutex proc_mtx_;
@@ -488,8 +522,8 @@ namespace simple_slam {
       gtsam::Pose3 init_pose(gtsam::Rot3::Ypr(0.0, pitch, roll), gtsam::Point3(0, 0, 0));
 
       Eigen::Vector3d g_expected_imu = R_li.transpose() * (init_pose.rotation().matrix().transpose() * Eigen::Vector3d(0, 0, cfg_.gravity_norm));
-      Eigen::Vector3d init_acc_bias  = mean_acc - g_expected_imu;
-      const double init_acc_clamp    = std::min(1.0, cfg_.max_acc_bias > 0.0 ? cfg_.max_acc_bias : 1.0);
+      Eigen::Vector3d init_acc_bias = moving_at_init ? Eigen::Vector3d(Eigen::Vector3d::Zero()) : Eigen::Vector3d(mean_acc - g_expected_imu);
+      const double init_acc_clamp    = std::min(0.5, cfg_.max_acc_bias > 0.0 ? cfg_.max_acc_bias : 0.5);
       if (init_acc_bias.norm() > init_acc_clamp) {
         init_acc_bias *= (init_acc_clamp / init_acc_bias.norm());
       }
@@ -533,11 +567,36 @@ namespace simple_slam {
 
     lio_output_t processScan(const buffered_scan_t& scan, const std::vector<imu_data_t>& imus_for_preint, const std::vector<imu_data_t>& scan_imus,
                              const imu_data_t* next_imu_after_scan) {
-      double prev_t = last_scan_time_;
+      double prev_t             = last_scan_time_;
+      double acc_std_interval   = 0.0;
+      Eigen::Vector3d mean_acc  = Eigen::Vector3d::Zero();
+      Eigen::Vector3d mean_gyro = Eigen::Vector3d::Zero();
+      if (!imus_for_preint.empty()) {
+        for (const auto& imu : imus_for_preint) {
+          mean_acc += imu.acc;
+          mean_gyro += imu.gyro;
+        }
+        mean_acc /= static_cast<double>(imus_for_preint.size());
+        mean_gyro /= static_cast<double>(imus_for_preint.size());
+        double acc_var = 0.0;
+        for (const auto& imu : imus_for_preint) {
+          acc_var += (imu.acc - mean_acc).squaredNorm();
+        }
+        acc_std_interval = std::sqrt(acc_var / static_cast<double>(imus_for_preint.size()));
+      }
+
+      // Clip extreme non-physical impact spikes (> 2g above gravity) before preintegration
+      const double max_acc_mag = cfg_.gravity_norm + 20.0;
+      auto sanitize_acc = [max_acc_mag](const Eigen::Vector3d& a) -> Eigen::Vector3d {
+        const double n = a.norm();
+        if (!a.allFinite() || n < 1e-6) return Eigen::Vector3d::Zero();
+        return (n > max_acc_mag) ? (a * (max_acc_mag / n)) : a;
+      };
+
       for (const auto& imu : imus_for_preint) {
         double dt = imu.timestamp - prev_t;
         if (dt > 0.0 && dt < 0.2) {
-          imu_preintegrated_->integrateMeasurement(imu.acc, imu.gyro, dt);
+          imu_preintegrated_->integrateMeasurement(sanitize_acc(imu.acc), imu.gyro, dt);
         }
         if (imu.timestamp > prev_t) prev_t = imu.timestamp;
       }
@@ -551,7 +610,7 @@ namespace simple_slam {
           acc_i        = (1.0 - alpha) * last_imu_.acc + alpha * next_imu_after_scan->acc;
           gyr_i        = (1.0 - alpha) * last_imu_.gyro + alpha * next_imu_after_scan->gyro;
         }
-        imu_preintegrated_->integrateMeasurement(acc_i, gyr_i, dt);
+        imu_preintegrated_->integrateMeasurement(sanitize_acc(acc_i), gyr_i, dt);
         prev_t = scan.end_time;
       }
       last_scan_time_ = std::max(prev_t, scan.end_time);
@@ -562,7 +621,21 @@ namespace simple_slam {
         imu_preintegrated_->resetIntegrationAndSetBias(prev_bias_);
       }
 
-      gtsam::NavState predicted_state = imu_ok ? imu_preintegrated_->predict(prev_state_, prev_bias_) : prev_state_;
+      // Guard against severe impulsive contact chatter (e.g. legged footstep / off-road shock):
+      // when accelerometer std-dev explodes, trust gyro rotation + constant-velocity translation
+      // instead of letting non-physical shock impulses corrupt the preintegrated velocity.
+      const bool imu_shock = (acc_std_interval > 2.5);
+      gtsam::NavState predicted_state;
+      if (imu_ok && !imu_shock) {
+        predicted_state = imu_preintegrated_->predict(prev_state_, prev_bias_);
+      } else if (imu_ok && imu_shock) {
+        gtsam::NavState imu_pred = imu_preintegrated_->predict(prev_state_, prev_bias_);
+        gtsam::Pose3 cv_pose(imu_pred.pose().rotation(), prev_state_.pose().translation() + prev_state_.v() * imu_dt);
+        predicted_state = gtsam::NavState(cv_pose, prev_state_.v());
+        imu_ok          = false;
+      } else {
+        predicted_state = prev_state_;
+      }
       if (!isNavStateFinite(predicted_state) || predicted_state.v().norm() > cfg_.max_velocity) {
         Eigen::Vector3d safe_v = prev_state_.v();
         if (!safe_v.allFinite()) safe_v.setZero();
@@ -576,7 +649,8 @@ namespace simple_slam {
       Eigen::Vector3d v_end_body  = predicted_state.pose().rotation().matrix().transpose() * avg_v_world;
       auto scan_cloud             = deskewAndDownsample(scan.pts, scan.start_time, scan.end_time, scan_imus, v_end_body);
 
-      // Evenly distributed point sampling
+      // Range-stratified point sampling: guarantee sufficient near-field ground/rock points
+      // (critical for sparse 16-ring LiDARs like VLP-16 in forested/sloped outdoor terrain)
       std::vector<size_t> opt_indices;
       const size_t n_pts = scan_cloud->size();
       const size_t max_c = static_cast<size_t>(std::max(1, cfg_.max_correspondences));
@@ -584,9 +658,37 @@ namespace simple_slam {
         opt_indices.resize(n_pts);
         for (size_t i = 0; i < n_pts; ++i) opt_indices[i] = i;
       } else {
-        opt_indices.reserve(max_c);
-        for (size_t k = 0; k < max_c; ++k) {
-          opt_indices.push_back((k * n_pts) / max_c);
+        const float near_sq = static_cast<float>(cfg_.near_range_thresh * cfg_.near_range_thresh);
+        std::vector<size_t> near_idx;
+        std::vector<size_t> far_idx;
+        near_idx.reserve(n_pts / 2);
+        far_idx.reserve(n_pts / 2);
+        for (size_t i = 0; i < n_pts; ++i) {
+          const auto& pt = scan_cloud->points[i];
+          const float r2 = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
+          if (r2 <= near_sq) {
+            near_idx.push_back(i);
+          } else {
+            far_idx.push_back(i);
+          }
+        }
+        const double ratio    = std::clamp(cfg_.near_sample_ratio, 0.0, 1.0);
+        size_t quota_near     = std::min(near_idx.size(), static_cast<size_t>(std::round(static_cast<double>(max_c) * ratio)));
+        size_t quota_far      = std::min(far_idx.size(), max_c - quota_near);
+        if (quota_near + quota_far < max_c) {
+          const size_t rem = max_c - (quota_near + quota_far);
+          if (near_idx.size() > quota_near) {
+            quota_near = std::min(near_idx.size(), quota_near + rem);
+          } else if (far_idx.size() > quota_far) {
+            quota_far = std::min(far_idx.size(), quota_far + rem);
+          }
+        }
+        opt_indices.reserve(quota_near + quota_far);
+        for (size_t k = 0; k < quota_near; ++k) {
+          opt_indices.push_back(near_idx[(k * near_idx.size()) / quota_near]);
+        }
+        for (size_t k = 0; k < quota_far; ++k) {
+          opt_indices.push_back(far_idx[(k * far_idx.size()) / quota_far]);
         }
       }
 
@@ -600,9 +702,11 @@ namespace simple_slam {
         estimateCovariancesSubset(*scan_sg, *scan_kdtree, opt_indices, cov_ready);
       }
 
-      // IMU-based stationary pre-check for ZUPT
-      bool imu_stationary = false;
-      if (cfg_.enable_zupt && imu_ok && imus_for_preint.size() >= 3 && prev_state_.v().norm() < 0.15) {
+      // IMU-based stationary pre-check (ZUPT) & gravity direction observation
+      bool imu_stationary        = false;
+      bool has_gravity_obs       = false;
+      Eigen::Vector3d grav_b_up  = Eigen::Vector3d(0.0, 0.0, 1.0);
+      if (imu_ok && imus_for_preint.size() >= 3) {
         Eigen::Vector3d mean_acc  = Eigen::Vector3d::Zero();
         Eigen::Vector3d mean_gyro = Eigen::Vector3d::Zero();
         for (const auto& imu : imus_for_preint) {
@@ -616,11 +720,20 @@ namespace simple_slam {
         for (const auto& imu : imus_for_preint) {
           acc_var += (imu.acc - mean_acc).squaredNorm();
         }
-        double acc_std  = std::sqrt(acc_var / static_cast<double>(imus_for_preint.size()));
-        double gyr_corr = (mean_gyro - prev_bias_.gyroscope()).norm();
-        double acc_diff = std::abs((mean_acc - prev_bias_.accelerometer()).norm() - cfg_.gravity_norm);
-        if (gyr_corr < 0.02 && acc_std < 0.15 && acc_diff < 0.35) {
+        const double acc_std          = std::sqrt(acc_var / static_cast<double>(imus_for_preint.size()));
+        const Eigen::Vector3d acc_cor = mean_acc - prev_bias_.accelerometer();
+        const double gyr_corr         = (mean_gyro - prev_bias_.gyroscope()).norm();
+        const double acc_diff         = std::abs(acc_cor.norm() - cfg_.gravity_norm);
+
+        if (cfg_.enable_zupt && prev_state_.v().norm() < 0.20 && gyr_corr < 0.03 && acc_std < 0.25 && acc_diff < 0.45) {
           imu_stationary = true;
+        }
+        if (cfg_.enable_gravity_attitude && acc_cor.norm() > 1e-3 && acc_diff < cfg_.gravity_align_acc_thresh && acc_std < 0.8) {
+          const Eigen::Vector3d acc_lidar = cfg_.T_lidar_imu.rotation().matrix() * acc_cor;
+          if (acc_lidar.allFinite() && acc_lidar.norm() > 1e-3) {
+            grav_b_up       = acc_lidar.normalized();
+            has_gravity_obs = true;
+          }
         }
       }
 
@@ -644,8 +757,10 @@ namespace simple_slam {
         if (imu_ok) {
           graph.add(gtsam::CombinedImuFactor(X(0), V(0), X(1), V(1), B(0), B(1), *imu_preintegrated_));
         } else {
-          auto weak_pose_noise = gtsam::noiseModel::Isotropic::Sigma(6, 1.0);
-          graph.add(gtsam::BetweenFactor<gtsam::Pose3>(X(0), X(1), gtsam::Pose3(), weak_pose_noise));
+          // Gyro-rotation + constant-velocity pose prior when IMU accelerometer suffered severe shock
+          gtsam::Pose3 rel_pred = prev_state_.pose().between(predicted_state.pose());
+          auto weak_pose_noise  = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 0.05, 0.05, 0.05, 0.5, 0.5, 0.5).finished());
+          graph.add(gtsam::BetweenFactor<gtsam::Pose3>(X(0), X(1), rel_pred, weak_pose_noise));
           graph.add(gtsam::BetweenFactor<gtsam::Vector3>(V(0), V(1), gtsam::Vector3::Zero(), prior_vel_noise_));
           graph.add(gtsam::BetweenFactor<gtsam::imuBias::ConstantBias>(B(0), B(1), gtsam::imuBias::ConstantBias(), prior_bias_noise_));
         }
@@ -754,16 +869,16 @@ namespace simple_slam {
           Eigen::Vector3d reg_t = Eigen::Vector3d::Constant(1e-6);
           Eigen::Vector3d reg_r = Eigen::Vector3d::Constant(1e-6);
 
-          const double t_ratio_thresh = 0.01 * std::max(0.0, evals_t(2));
+          const double t_ratio_thresh = 0.005 * std::max(0.0, evals_t(2));
           const double r_ratio_thresh = 0.005 * std::max(0.0, evals_r(2));
 
           for (int k = 0; k < 3; ++k) {
             if (evals_t(k) < cfg_.degeneracy_thresh_trans || evals_t(k) < t_ratio_thresh) {
-              reg_t(k)        = 400.0; // sigma = 0.05 m toward predicted pose
+              reg_t(k)        = 100.0; // sigma = 0.10 m soft pull toward predicted pose along degenerate axis
               iter_degenerate = true;
             }
             if (evals_r(k) < cfg_.degeneracy_thresh_rot || evals_r(k) < r_ratio_thresh) {
-              reg_r(k)        = 2500.0; // sigma = 0.02 rad toward predicted pose
+              reg_r(k)        = 400.0; // sigma = 0.05 rad soft pull toward predicted pose along degenerate axis
               iter_degenerate = true;
             }
           }
@@ -779,6 +894,11 @@ namespace simple_slam {
             auto deg_noise             = gtsam::noiseModel::Gaussian::Information(Info_reg);
             graph.add(gtsam::PriorFactor<gtsam::Pose3>(X(1), predicted_state.pose(), deg_noise));
           }
+        }
+
+        // Soft continuous gravity attitude constraint (prevents pitch/roll runaway -> Z velocity drift)
+        if (has_gravity_obs) {
+          graph.add(gtsam::Pose3AttitudeFactor(X(1), gtsam::Unit3(0.0, 0.0, 1.0), gravity_att_noise_, gtsam::Unit3(grav_b_up)));
         }
 
         // Zero Velocity Update (ZUPT) when stationary
@@ -847,9 +967,23 @@ namespace simple_slam {
       }
 
       bool match_success = opt_ok && (valid_corresp_count >= cfg_.min_correspondences);
-      if (!match_success) {
+      if (match_success && imu_dt > 1e-3) {
+        // Kinematic velocity consistency: prevent IMU bias/shock from building runaway velocity
+        // inconsistent with LiDAR frame-to-frame displacement
+        const Eigen::Vector3d v_lidar = (cur_state.pose().translation() - prev_state_.pose().translation()) / imu_dt;
+        if (v_lidar.allFinite() && v_lidar.norm() <= cfg_.max_velocity) {
+          const Eigen::Vector3d v_opt = cur_state.v();
+          const double v_err          = (v_opt - v_lidar).norm();
+          if (imu_shock || !imu_ok) {
+            cur_state = gtsam::NavState(cur_state.pose(), 0.7 * v_lidar + 0.3 * prev_state_.v());
+          } else if (v_err > 0.5) {
+            // Smoothly pull runaway velocity back toward LiDAR-consistent kinematics
+            cur_state = gtsam::NavState(cur_state.pose(), 0.5 * v_opt + 0.5 * v_lidar);
+          }
+        }
+      } else if (!match_success) {
         used_fallback = true;
-        Eigen::Vector3d damped_v = predicted_state.v() * 0.95;
+        Eigen::Vector3d damped_v = predicted_state.v() * 0.90;
         if (damped_v.norm() > cfg_.max_velocity) damped_v *= (cfg_.max_velocity / damped_v.norm());
         cur_state = gtsam::NavState(predicted_state.pose(), damped_v);
         cur_bias  = prev_bias_;
@@ -1027,24 +1161,25 @@ namespace simple_slam {
     }
 
     bool findNearestPlane(const gtsam::Point3& p_world, gtsam::Point3& q_out, gtsam::Vector3& normal_out) const {
+      constexpr int kNeighbors = 7;
+      std::vector<int> idx(kNeighbors);
+      std::vector<float> sq_dist(kNeighbors);
       pcl::PointXYZ search_pt(p_world.x(), p_world.y(), p_world.z());
-      std::vector<int> idx(5);
-      std::vector<float> sq_dist(5);
 
-      if (kdtree_->nearestKSearch(search_pt, 5, idx, sq_dist) < 5) return false;
-      if (sq_dist[4] > cfg_.max_plane_dist * cfg_.max_plane_dist) return false;
+      if (kdtree_->nearestKSearch(search_pt, kNeighbors, idx, sq_dist) < kNeighbors) return false;
+      if (sq_dist[kNeighbors - 1] > cfg_.max_plane_dist * cfg_.max_plane_dist) return false;
 
-      Eigen::Matrix<double, 5, 3> pts;
+      Eigen::Matrix<double, kNeighbors, 3> pts;
       Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
-      for (int i = 0; i < 5; ++i) {
+      for (int i = 0; i < kNeighbors; ++i) {
         const auto& pt = local_map_->points[idx[i]];
         pts.row(i) << pt.x, pt.y, pt.z;
         centroid += pts.row(i).transpose();
       }
-      centroid /= 5.0;
+      centroid /= static_cast<double>(kNeighbors);
 
       Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
-      for (int i = 0; i < 5; ++i) {
+      for (int i = 0; i < kNeighbors; ++i) {
         Eigen::Vector3d d = pts.row(i).transpose() - centroid;
         cov += d * d.transpose();
       }
@@ -1052,10 +1187,11 @@ namespace simple_slam {
       Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig;
       eig.computeDirect(cov);
       Eigen::Vector3d evals = eig.eigenvalues();
-      if (evals(1) < 1e-6 || evals(0) > 0.1 * evals(1)) return false;
+      // Reject 1D collinear ring lines (evals(1) << evals(2)) and non-planar 3D foliage/blobs (evals(0) > 0.1 * evals(1))
+      if (evals(2) < 1e-4 || evals(1) < 0.04 * evals(2) || evals(0) > 0.1 * evals(1)) return false;
 
       Eigen::Vector3d normal = eig.eigenvectors().col(0).normalized();
-      for (int i = 0; i < 5; ++i) {
+      for (int i = 0; i < kNeighbors; ++i) {
         if (std::abs(normal.dot(pts.row(i).transpose() - centroid)) > cfg_.plane_fit_thresh) return false;
       }
 

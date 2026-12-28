@@ -82,8 +82,16 @@ namespace simple_slam {
       cfg.max_velocity               = param<double>("lio.max_velocity", 30.0);
       cfg.enable_zupt                = param<bool>("lio.enable_zupt", true);
       cfg.enable_degeneracy_handling = param<bool>("lio.enable_degeneracy_handling", true);
-      cfg.degeneracy_thresh_trans    = param<double>("lio.degeneracy_thresh_trans", 5000.0);
-      cfg.degeneracy_thresh_rot      = param<double>("lio.degeneracy_thresh_rot", 2000.0);
+      cfg.degeneracy_thresh_trans    = param<double>("lio.degeneracy_thresh_trans", 200.0);
+      cfg.degeneracy_thresh_rot      = param<double>("lio.degeneracy_thresh_rot", 400.0);
+      cfg.enable_gravity_attitude    = param<bool>("lio.enable_gravity_attitude", true);
+      cfg.gravity_attitude_sigma     = param<double>("lio.gravity_attitude_sigma", 0.08);
+      cfg.gravity_align_acc_thresh   = param<double>("lio.gravity_align_acc_thresh", 0.60);
+      cfg.near_range_thresh          = param<double>("lio.near_range_thresh", 12.0);
+      cfg.near_sample_ratio          = param<double>("lio.near_sample_ratio", 0.60);
+      cfg.init_max_acc_std           = param<double>("lio.init_max_acc_std", 0.35);
+      cfg.init_max_gyro_norm         = param<double>("lio.init_max_gyro_norm", 0.10);
+      cfg.init_max_wait_scans        = param<int>("lio.init_max_wait_scans", 25);
 
       std::vector<double> ext = param<std::vector<double>>("lio.T_lidar_imu", {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0});
       if (ext.size() == 7) {
