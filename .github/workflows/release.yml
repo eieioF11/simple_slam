@@ -10,9 +10,6 @@ jobs:
       fail-fast: false
       matrix:
         distro:
-          - name: humble
-            ubuntu: ubuntu2204
-            common_tools_ref: main
           - name: jazzy
             ubuntu: ubuntu2404
             common_tools_ref: jazzy
