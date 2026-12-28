@@ -36,10 +36,11 @@ namespace simple_slam {
       RCLCPP_INFO(this->get_logger(), "Starting Map Builder Node...");
 
       map_builder_config_t cfg;
-      cfg.global_voxel_size = param<double>("map_builder.global_voxel_size", 0.2);
-      cfg.grid_resolution   = param<double>("map_builder.grid_resolution", 0.05);
-      cfg.z_min_filter      = param<double>("map_builder.z_min_filter", 0.1);
-      cfg.z_max_filter      = param<double>("map_builder.z_max_filter", 1.5);
+      cfg.global_voxel_size     = param<double>("map_builder.global_voxel_size", 0.2);
+      cfg.grid_resolution       = param<double>("map_builder.grid_resolution", 0.05);
+      cfg.z_min_filter          = param<double>("map_builder.z_min_filter", 0.1);
+      cfg.z_max_filter          = param<double>("map_builder.z_max_filter", 1.5);
+      cfg.use_relative_z_filter = param<bool>("map_builder.use_relative_z_filter", true);
 
       core_ = std::make_unique<MapBuilderCore>(cfg);
 
@@ -52,7 +53,7 @@ namespace simple_slam {
       odom_sub_.subscribe(this, "scan_matcher/keyframe_odom");
       cloud_sub_.subscribe(this, "scan_matcher/out_points");
 
-      sync_ = std::make_shared<message_filters::Synchronizer<SyncPolicy>>(SyncPolicy(10), odom_sub_, cloud_sub_);
+      sync_ = std::make_shared<message_filters::Synchronizer<SyncPolicy>>(SyncPolicy(50), odom_sub_, cloud_sub_);
       sync_->registerCallback(std::bind(&MapBuilder::keyframeCallback, this, std::placeholders::_1, std::placeholders::_2));
 
       save_map_srv_ = this->create_service<std_srvs::srv::Trigger>(

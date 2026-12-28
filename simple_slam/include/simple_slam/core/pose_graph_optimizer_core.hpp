@@ -13,7 +13,9 @@
 
 #include <gtsam/geometry/Pose3.h>
 #include <gtsam/geometry/Rot3.h>
+#include <gtsam/geometry/Unit3.h>
 #include <gtsam/inference/Symbol.h>
+#include <gtsam/navigation/AttitudeFactor.h>
 #include <gtsam/navigation/ImuFactor.h>
 #include <gtsam/navigation/NavState.h>
 #include <gtsam/nonlinear/ISAM2.h>
@@ -40,6 +42,11 @@ namespace simple_slam {
     double relinearize_threshold = 0.1;
     int relinearize_skip         = 1;
     int isam2_update_num         = 3;
+
+    // Roll/Pitch gravity prior (anchors global map levelness without constraining yaw or XYZ)
+    bool enable_gravity_prior      = true;
+    double gravity_prior_sigma     = 0.04; // [rad] (~2.3 deg)
+    bool enable_dynamic_covariance = true;
 
     double imu_acc_scale       = 1.0;
     double imu_gyro_scale      = 1.0;
@@ -84,6 +91,9 @@ namespace simple_slam {
       loop_noise_         = gtsam::noiseModel::Robust::Create(gtsam::noiseModel::mEstimator::DCS::Create(1.0), base_loop);
       invalid_odom_noise_ = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << 10.0, 10.0, 10.0, 10.0, 10.0, 10.0).finished());
 
+      auto base_grav = gtsam::noiseModel::Isotropic::Sigma(2, std::max(1e-3, cfg_.gravity_prior_sigma));
+      gravity_noise_ = gtsam::noiseModel::Robust::Create(gtsam::noiseModel::mEstimator::Huber::Create(0.15), base_grav);
+
       if (cfg_.use_imu) {
         prior_vel_noise_  = gtsam::noiseModel::Isotropic::Sigma(3, cfg_.prior_vel_sigma);
         prior_bias_noise_ = gtsam::noiseModel::Isotropic::Sigma(6, cfg_.prior_bias_sigma);
@@ -115,7 +125,7 @@ namespace simple_slam {
       }
     }
 
-    pose_graph_result_t addOdometry(int kf_id, double timestamp, const gtsam::Pose3& raw_pose, bool is_odom_valid) {
+    pose_graph_result_t addOdometry(int kf_id, double timestamp, const gtsam::Pose3& raw_pose, bool is_odom_valid, bool is_degenerate = false) {
       std::lock_guard<std::mutex> lock(mtx_);
       pose_graph_result_t result;
 
@@ -124,7 +134,6 @@ namespace simple_slam {
       }
 
       gtsam::Pose3 current_pose = raw_pose;
-      auto current_odom_noise   = is_odom_valid ? odom_noise_ : invalid_odom_noise_;
 
       if (last_kf_id_ == -1) {
         if (cfg_.use_imu) {
@@ -204,7 +213,14 @@ namespace simple_slam {
         }
 
         gtsam::Pose3 relative_pose = last_pose_.between(current_pose);
+        auto current_odom_noise    = makeOdomNoise(relative_pose, is_odom_valid, is_degenerate);
         graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(X(last_kf_id_), X(kf_id), relative_pose, current_odom_noise));
+
+        // Soft roll/pitch attitude prior derived from gravity-aligned LIO pose (keeps map level across loops)
+        if (cfg_.enable_gravity_prior && cfg_.gravity_prior_sigma > 0.0 && !cfg_.use_imu && is_odom_valid && !is_degenerate) {
+          gtsam::Point3 b_up = current_pose.rotation().unrotate(gtsam::Point3(0.0, 0.0, 1.0));
+          graph_.add(gtsam::Pose3AttitudeFactor(X(kf_id), gtsam::Unit3(0.0, 0.0, 1.0), gravity_noise_, gtsam::Unit3(b_up)));
+        }
 
         gtsam::Pose3 optimized_prev_pose = current_estimate_.exists(X(last_kf_id_)) ? current_estimate_.at<gtsam::Pose3>(X(last_kf_id_)) : last_pose_;
 
@@ -255,7 +271,8 @@ namespace simple_slam {
       return result;
     }
 
-    pose_graph_result_t addLoopClosure(int target_id, int current_id, const gtsam::Pose3& relative_pose) {
+    pose_graph_result_t addLoopClosure(int target_id, int current_id, const gtsam::Pose3& relative_pose, double inlier_rmse = -1.0,
+                                       double inlier_ratio = -1.0) {
       std::lock_guard<std::mutex> lock(mtx_);
       pose_graph_result_t result;
 
@@ -268,7 +285,8 @@ namespace simple_slam {
         return result;
       }
 
-      graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(X(target_id), X(current_id), relative_pose, loop_noise_));
+      auto current_loop_noise = makeLoopNoise(inlier_rmse, inlier_ratio);
+      graph_.add(gtsam::BetweenFactor<gtsam::Pose3>(X(target_id), X(current_id), relative_pose, current_loop_noise));
 
       const int loop_updates = std::clamp(cfg_.isam2_update_num, 1, 10);
       if (!updateIsam2Locked(loop_updates)) {
@@ -311,11 +329,41 @@ namespace simple_slam {
     gtsam::noiseModel::Diagonal::shared_ptr prior_noise_;
     gtsam::noiseModel::Diagonal::shared_ptr odom_noise_;
     gtsam::noiseModel::Base::shared_ptr loop_noise_;
+    gtsam::noiseModel::Base::shared_ptr gravity_noise_;
     gtsam::noiseModel::Diagonal::shared_ptr invalid_odom_noise_;
     gtsam::noiseModel::Isotropic::shared_ptr prior_vel_noise_;
     gtsam::noiseModel::Isotropic::shared_ptr prior_bias_noise_;
     gtsam::noiseModel::Isotropic::shared_ptr bias_rw_noise_;
     gtsam::noiseModel::Isotropic::shared_ptr zero_vel_noise_;
+
+    gtsam::SharedNoiseModel makeOdomNoise(const gtsam::Pose3& relative_pose, bool is_odom_valid, bool is_degenerate) const {
+      if (!is_odom_valid) {
+        return invalid_odom_noise_;
+      }
+      if (!cfg_.enable_dynamic_covariance) {
+        return odom_noise_;
+      }
+      const double dist      = relative_pose.translation().norm();
+      const double rot       = relative_pose.rotation().axisAngle().second;
+      const double deg_scale = is_degenerate ? 3.0 : 1.0;
+
+      const double rot_s = std::clamp(0.008 + 0.02 * rot + 0.003 * dist, 0.008, 0.08) * deg_scale;
+      const double xy_s  = std::clamp(0.015 + 0.03 * dist + 0.02 * rot, 0.015, 0.25) * deg_scale;
+      const double z_s   = std::clamp(0.015 + 0.03 * dist + 0.02 * rot, 0.015, 0.25) * deg_scale;
+      return gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << rot_s, rot_s, rot_s, xy_s, xy_s, z_s).finished());
+    }
+
+    gtsam::SharedNoiseModel makeLoopNoise(double inlier_rmse, double inlier_ratio) const {
+      if (!cfg_.enable_dynamic_covariance || inlier_rmse <= 0.0) {
+        return loop_noise_;
+      }
+      const double rmse_scale  = std::clamp(inlier_rmse / 0.15, 0.6, 4.0);
+      const double ratio_scale = (inlier_ratio > 0.05) ? std::clamp(0.6 / inlier_ratio, 0.8, 2.5) : 1.0;
+      const double scale       = std::clamp(rmse_scale * std::sqrt(ratio_scale), 0.6, 5.0);
+      const double sig         = 0.02 * scale;
+      auto base                = gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << sig, sig, sig, sig, sig, sig).finished());
+      return gtsam::noiseModel::Robust::Create(gtsam::noiseModel::mEstimator::DCS::Create(1.0), base);
+    }
 
     bool updateIsam2Locked(int extra_updates) {
       try {

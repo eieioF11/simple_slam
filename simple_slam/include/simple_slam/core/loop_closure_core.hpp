@@ -5,6 +5,8 @@
 #include <iterator>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Dense>
@@ -54,9 +56,10 @@ namespace simple_slam {
   };
 
   struct loop_keyframe_t {
-    int id = -1;
-    Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
-    pcl::PointCloud<pcl::PointXYZ>::Ptr cloud;
+    int id                   = -1;
+    Eigen::Matrix4d raw_pose = Eigen::Matrix4d::Identity();
+    Eigen::Matrix4d opt_pose = Eigen::Matrix4d::Identity();
+    pcl::PointCloud<pcl::PointXYZ>::Ptr local_cloud; // Points in keyframe local frame
   };
 
   struct loop_closure_result_t {
@@ -72,38 +75,77 @@ namespace simple_slam {
   public:
     explicit LoopClosureCore(const loop_closure_config_t& config = loop_closure_config_t()) : cfg_(config) {}
 
+    /**
+     * @brief Update stored keyframe poses with latest optimized trajectory from PoseGraphOptimizer.
+     */
+    void updateOptimizedPoses(const std::vector<std::pair<int, Eigen::Matrix4d>>& optimized_poses) {
+      if (optimized_poses.empty()) return;
+      std::lock_guard<std::mutex> lock(mtx_);
+      int latest_matched_id = -1;
+      for (const auto& [id, pose] : optimized_poses) {
+        if (!pose.allFinite()) continue;
+        pending_opt_poses_[id] = pose;
+        auto it                = id_to_index_.find(id);
+        if (it != id_to_index_.end()) {
+          auto& kf    = keyframes_[it->second];
+          kf.opt_pose = pose;
+          if (id > latest_matched_id) {
+            latest_matched_id = id;
+            last_map_to_odom_ = pose * kf.raw_pose.inverse();
+          }
+        }
+      }
+    }
+
     loop_closure_result_t addKeyframeAndDetect(int kf_id,
                                                const Eigen::Matrix4d& pose,
                                                const pcl::PointCloud<pcl::PointXYZ>::Ptr& cloud) {
       loop_closure_result_t result;
-      if (!cloud) return result;
+      if (!cloud || cloud->empty() || !pose.allFinite()) return result;
 
-      pcl::PointCloud<pcl::PointXYZ>::Ptr downsampled_cloud(new pcl::PointCloud<pcl::PointXYZ>);
-      pcl::VoxelGrid<pcl::PointXYZ> voxel_filter;
-      voxel_filter.setLeafSize(cfg_.voxel_size, cfg_.voxel_size, cfg_.voxel_size);
-      voxel_filter.setInputCloud(cloud);
-      voxel_filter.filter(*downsampled_cloud);
+      // Downsample & store in keyframe-local frame once so submaps stay valid after pose graph updates
+      auto downsampled_world = downsampleCloud(cloud);
+      if (downsampled_world->empty()) return result;
+
+      pcl::PointCloud<pcl::PointXYZ>::Ptr local_cloud(new pcl::PointCloud<pcl::PointXYZ>);
+      pcl::transformPointCloud(*downsampled_world, *local_cloud, pose.inverse().cast<float>());
 
       loop_keyframe_t kf;
-      kf.id    = kf_id;
-      kf.pose  = pose;
-      kf.cloud = downsampled_cloud;
+      kf.id          = kf_id;
+      kf.raw_pose    = pose;
+      kf.local_cloud = local_cloud;
 
       std::lock_guard<std::mutex> lock(mtx_);
-      keyframes_.push_back(kf);
+      if (id_to_index_.find(kf_id) != id_to_index_.end()) {
+        return result;
+      }
+
+      auto opt_it = pending_opt_poses_.find(kf_id);
+      if (opt_it != pending_opt_poses_.end()) {
+        kf.opt_pose       = opt_it->second;
+        last_map_to_odom_ = kf.opt_pose * kf.raw_pose.inverse();
+      } else {
+        kf.opt_pose = last_map_to_odom_ * kf.raw_pose;
+      }
+
+      id_to_index_[kf_id] = keyframes_.size();
+      keyframes_.push_back(std::move(kf));
 
       if (keyframes_.size() < static_cast<size_t>(cfg_.skip_recent_frames + 1)) {
         return result;
       }
 
+      const auto& current_kf      = keyframes_.back();
       int loop_candidate_id       = -1;
       double min_dist             = cfg_.search_radius;
-      Eigen::Vector3d current_pos = pose.block<3, 1>(0, 3);
+      Eigen::Vector3d current_pos = current_kf.opt_pose.block<3, 1>(0, 3);
 
       for (size_t i = 0; i < keyframes_.size() - static_cast<size_t>(cfg_.skip_recent_frames); ++i) {
-        Eigen::Vector3d past_pos = keyframes_[i].pose.block<3, 1>(0, 3);
-        double dist_2d           = (current_pos.head<2>() - past_pos.head<2>()).norm();
+        Eigen::Vector3d past_pos = keyframes_[i].opt_pose.block<3, 1>(0, 3);
+        const double dz          = std::abs(current_pos.z() - past_pos.z());
+        if (dz > cfg_.max_z_diff) continue;
 
+        const double dist_2d = (current_pos.head<2>() - past_pos.head<2>()).norm();
         if (dist_2d < min_dist) {
           min_dist          = dist_2d;
           loop_candidate_id = keyframes_[i].id;
@@ -111,7 +153,7 @@ namespace simple_slam {
       }
 
       if (loop_candidate_id != -1) {
-        result = verifyLoopClosureLocked(loop_candidate_id, kf);
+        result = verifyLoopClosureLocked(loop_candidate_id, keyframes_.size() - 1);
       }
 
       return result;
@@ -120,9 +162,12 @@ namespace simple_slam {
   private:
     loop_closure_config_t cfg_;
     std::vector<loop_keyframe_t> keyframes_;
+    std::unordered_map<int, size_t> id_to_index_;
+    std::unordered_map<int, Eigen::Matrix4d> pending_opt_poses_;
+    Eigen::Matrix4d last_map_to_odom_ = Eigen::Matrix4d::Identity();
     std::mutex mtx_;
-    int last_matched_current_id_  = -1;
-    int last_attempt_current_id_  = -1;
+    int last_matched_current_id_ = -1;
+    int last_attempt_current_id_ = -1;
 
     pcl::PointCloud<pcl::PointXYZ>::Ptr downsampleCloud(const pcl::PointCloud<pcl::PointXYZ>::Ptr& in) const {
       pcl::PointCloud<pcl::PointXYZ>::Ptr out(new pcl::PointCloud<pcl::PointXYZ>);
@@ -135,8 +180,9 @@ namespace simple_slam {
       return out;
     }
 
-    loop_closure_result_t verifyLoopClosureLocked(int target_id, const loop_keyframe_t& current_kf) {
+    loop_closure_result_t verifyLoopClosureLocked(int target_id, size_t cur_idx) {
       loop_closure_result_t result;
+      const auto& current_kf = keyframes_[cur_idx];
 
       if (last_matched_current_id_ != -1 && current_kf.id - last_matched_current_id_ < cfg_.min_loop_interval) {
         return result;
@@ -146,39 +192,46 @@ namespace simple_slam {
       }
       last_attempt_current_id_ = current_kf.id;
 
-      auto target_it =
-          std::find_if(keyframes_.begin(), keyframes_.end(), [target_id](const loop_keyframe_t& k) { return k.id == target_id; });
-      if (target_it == keyframes_.end()) return result;
+      auto idx_it = id_to_index_.find(target_id);
+      if (idx_it == id_to_index_.end()) return result;
 
-      int target_idx = static_cast<int>(std::distance(keyframes_.begin(), target_it));
-      int t_start    = std::max(0, target_idx - cfg_.target_submap_radius);
-      int t_end      = std::min(static_cast<int>(keyframes_.size()) - 1, target_idx + cfg_.target_submap_radius);
+      const int target_idx   = static_cast<int>(idx_it->second);
+      const auto& target_kf  = keyframes_[target_idx];
+      const Eigen::Matrix4d T_target_inv  = target_kf.opt_pose.inverse();
+      const Eigen::Matrix4d T_current_inv = current_kf.opt_pose.inverse();
 
-      pcl::PointCloud<pcl::PointXYZ>::Ptr target_world(new pcl::PointCloud<pcl::PointXYZ>);
+      // Build target submap in target_kf's local frame using latest optimized poses
+      int t_start = std::max(0, target_idx - cfg_.target_submap_radius);
+      int t_end   = std::min(static_cast<int>(keyframes_.size()) - 1, target_idx + cfg_.target_submap_radius);
+      pcl::PointCloud<pcl::PointXYZ>::Ptr target_local_accum(new pcl::PointCloud<pcl::PointXYZ>);
       for (int i = t_start; i <= t_end; ++i) {
-        *target_world += *keyframes_[i].cloud;
+        if (!keyframes_[i].local_cloud || keyframes_[i].local_cloud->empty()) continue;
+        Eigen::Matrix4f rel = (T_target_inv * keyframes_[i].opt_pose).cast<float>();
+        pcl::PointCloud<pcl::PointXYZ> tmp;
+        pcl::transformPointCloud(*keyframes_[i].local_cloud, tmp, rel);
+        *target_local_accum += tmp;
       }
-      auto target_world_ds = downsampleCloud(target_world);
-      pcl::PointCloud<pcl::PointXYZ>::Ptr target_cloud(new pcl::PointCloud<pcl::PointXYZ>);
-      pcl::transformPointCloud(*target_world_ds, *target_cloud, target_it->pose.inverse().cast<float>());
+      auto target_cloud = downsampleCloud(target_local_accum);
 
-      int cur_idx = static_cast<int>(keyframes_.size()) - 1;
-      int s_start = std::max(0, cur_idx - cfg_.source_submap_past);
-      pcl::PointCloud<pcl::PointXYZ>::Ptr source_world(new pcl::PointCloud<pcl::PointXYZ>);
-      for (int i = s_start; i <= cur_idx; ++i) {
-        *source_world += *keyframes_[i].cloud;
+      // Build source submap in current_kf's local frame using latest optimized poses
+      int s_start = std::max(0, static_cast<int>(cur_idx) - cfg_.source_submap_past);
+      pcl::PointCloud<pcl::PointXYZ>::Ptr source_local_accum(new pcl::PointCloud<pcl::PointXYZ>);
+      for (int i = s_start; i <= static_cast<int>(cur_idx); ++i) {
+        if (!keyframes_[i].local_cloud || keyframes_[i].local_cloud->empty()) continue;
+        Eigen::Matrix4f rel = (T_current_inv * keyframes_[i].opt_pose).cast<float>();
+        pcl::PointCloud<pcl::PointXYZ> tmp;
+        pcl::transformPointCloud(*keyframes_[i].local_cloud, tmp, rel);
+        *source_local_accum += tmp;
       }
-      auto source_world_ds = downsampleCloud(source_world);
-      pcl::PointCloud<pcl::PointXYZ>::Ptr source_cloud(new pcl::PointCloud<pcl::PointXYZ>);
-      pcl::transformPointCloud(*source_world_ds, *source_cloud, current_kf.pose.inverse().cast<float>());
+      auto source_cloud = downsampleCloud(source_local_accum);
 
       if (target_cloud->size() < static_cast<size_t>(cfg_.min_inlier_count) ||
           source_cloud->size() < static_cast<size_t>(cfg_.min_inlier_count)) {
         return result;
       }
 
-      Eigen::Matrix4d initial_guess   = Eigen::Matrix4d::Identity();
-      initial_guess.block<3, 3>(0, 0) = target_it->pose.block<3, 3>(0, 0).transpose() * current_kf.pose.block<3, 3>(0, 0);
+      // Full SE(3) initial guess (rotation + translation) from latest optimized poses: T_target^-1 * T_current
+      Eigen::Matrix4d initial_guess = T_target_inv * current_kf.opt_pose;
 
       pcl::PointCloud<pcl::PointXYZ> aligned_cloud;
       Eigen::Matrix4d relative_pose = initial_guess;

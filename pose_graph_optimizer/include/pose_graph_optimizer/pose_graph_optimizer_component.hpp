@@ -25,10 +25,13 @@ namespace simple_slam {
   public:
     PoseGraphOptimizer(const rclcpp::NodeOptions& options = rclcpp::NodeOptions()) : ext_rclcpp::ExtensionNode("pose_graph_optimizer", options) {
       pose_graph_config_t cfg;
-      cfg.use_imu               = param<bool>("pose_graph_optimizer.use_imu", false);
-      cfg.relinearize_threshold = param<double>("pose_graph_optimizer.isam2.relinearizeThreshold", 0.1);
-      cfg.relinearize_skip      = param<int>("pose_graph_optimizer.isam2.relinearizeSkip", 1);
-      cfg.isam2_update_num      = param<int>("pose_graph_optimizer.isam2.update_num", 3);
+      cfg.use_imu                   = param<bool>("pose_graph_optimizer.use_imu", false);
+      cfg.relinearize_threshold     = param<double>("pose_graph_optimizer.isam2.relinearizeThreshold", 0.1);
+      cfg.relinearize_skip          = param<int>("pose_graph_optimizer.isam2.relinearizeSkip", 1);
+      cfg.isam2_update_num          = param<int>("pose_graph_optimizer.isam2.update_num", 3);
+      cfg.enable_gravity_prior      = param<bool>("pose_graph_optimizer.enable_gravity_prior", true);
+      cfg.gravity_prior_sigma       = param<double>("pose_graph_optimizer.gravity_prior_sigma", 0.04);
+      cfg.enable_dynamic_covariance = param<bool>("pose_graph_optimizer.enable_dynamic_covariance", true);
 
       if (cfg.use_imu) {
         RCLCPP_INFO(this->get_logger(), "Starting GTSAM Pose Graph Optimizer WITH IMU (Tightly-coupled)...");
@@ -128,7 +131,8 @@ namespace simple_slam {
       double timestamp        = toSec(msg->header.stamp);
       gtsam::Pose3 pose       = toGtsamPose(msg->pose.pose);
       bool is_odom_valid      = (msg->pose.covariance[0] < 100.0);
-      pose_graph_result_t res = core_->addOdometry(kf_id, timestamp, pose, is_odom_valid);
+      bool is_degenerate      = (msg->pose.covariance[1] > 0.5);
+      pose_graph_result_t res = core_->addOdometry(kf_id, timestamp, pose, is_odom_valid, is_degenerate);
 
       if (res.gravity_aligned) {
         RCLCPP_INFO(this->get_logger(), "Gravity Alignment Applied: Roll=%.3f, Pitch=%.3f", res.init_roll, res.init_pitch);
@@ -137,6 +141,7 @@ namespace simple_slam {
         RCLCPP_WARN(this->get_logger(), "Large IMU gap detected (%f s). Truncating to prevent explosion.", res.last_imu_gap);
       }
       if (res.updated) {
+        publishMapToOdomTf();
         publishOptimizedPath(msg->header.stamp, res.optimized_poses);
       }
     }
@@ -152,14 +157,18 @@ namespace simple_slam {
       }
 
       gtsam::Pose3 rel_pose   = toGtsamPose(msg->pose.pose);
-      pose_graph_result_t res = core_->addLoopClosure(loop_target_id, current_id, rel_pose);
+      double inlier_rmse      = (msg->pose.covariance[0] > 0.0) ? msg->pose.covariance[0] : -1.0;
+      double inlier_ratio     = (msg->pose.covariance[1] > 0.0) ? msg->pose.covariance[1] : -1.0;
+      pose_graph_result_t res = core_->addLoopClosure(loop_target_id, current_id, rel_pose, inlier_rmse, inlier_ratio);
 
       if (res.ignored_missing_node) {
         RCLCPP_WARN(this->get_logger(), "Loop closure node not found in graph. Ignored.");
         return;
       }
       if (res.updated) {
-        RCLCPP_INFO(this->get_logger(), "Loop Closure Added: %d -> %d", current_id, loop_target_id);
+        RCLCPP_INFO(this->get_logger(), "Loop Closure Added: %d -> %d (rmse=%.3f, inlier=%.2f)", current_id, loop_target_id, inlier_rmse,
+                    inlier_ratio);
+        publishMapToOdomTf();
         publishOptimizedPath(msg->header.stamp, res.optimized_poses);
       }
     }

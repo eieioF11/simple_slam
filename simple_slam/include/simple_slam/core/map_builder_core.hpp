@@ -33,9 +33,10 @@ namespace simple_slam {
   struct map_builder_config_t {
     double global_voxel_size = 0.2;
     double grid_resolution   = 0.05;
-    double z_min_filter      = 0.1;
-    double z_max_filter      = 1.5;
-    double grid_padding      = 1.0;
+    double z_min_filter         = 0.1;
+    double z_max_filter         = 1.5;
+    bool use_relative_z_filter  = true; // Filter 2D occupancy points relative to keyframe Z (handles hilly terrain)
+    double grid_padding         = 1.0;
 
     double l_occ  = std::log(0.7 / 0.3);
     double l_free = std::log(0.3 / 0.7);
@@ -155,7 +156,8 @@ namespace simple_slam {
 
           const Eigen::Vector3d origin = opt_pose.block<3, 1>(0, 3);
           for (const auto& pt : tf_cloud->points) {
-            if (pt.z < cfg_.z_min_filter || pt.z > cfg_.z_max_filter) continue;
+            const double z_eval = cfg_.use_relative_z_filter ? (static_cast<double>(pt.z) - origin.z()) : static_cast<double>(pt.z);
+            if (z_eval < cfg_.z_min_filter || z_eval > cfg_.z_max_filter) continue;
             has_2d = true;
             if (pt.x < min_x) min_x = pt.x;
             if (pt.x > max_x) max_x = pt.x;
@@ -206,7 +208,8 @@ namespace simple_slam {
           float max_y = min_y;
           bool has_2d = false;
           for (const auto& pt : tf_cloud->points) {
-            if (pt.z < cfg_.z_min_filter || pt.z > cfg_.z_max_filter) continue;
+            const double z_eval = cfg_.use_relative_z_filter ? (static_cast<double>(pt.z) - origin.z()) : static_cast<double>(pt.z);
+            if (z_eval < cfg_.z_min_filter || z_eval > cfg_.z_max_filter) continue;
             has_2d = true;
             if (pt.x < min_x) min_x = pt.x;
             if (pt.x > max_x) max_x = pt.x;
@@ -480,7 +483,8 @@ namespace simple_slam {
       unique_hits.reserve(std::min<size_t>(cloud.size(), 2048));
 
       for (const auto& pt : cloud.points) {
-        if (pt.z < cfg_.z_min_filter || pt.z > cfg_.z_max_filter) continue;
+        const double z_eval = cfg_.use_relative_z_filter ? (static_cast<double>(pt.z) - origin.z()) : static_cast<double>(pt.z);
+        if (z_eval < cfg_.z_min_filter || z_eval > cfg_.z_max_filter) continue;
         int px = static_cast<int>(std::floor((pt.x - grid_min_x_) * inv_res));
         int py = static_cast<int>(std::floor((pt.y - grid_min_y_) * inv_res));
         if (px < 0 || px >= grid_width_ || py < 0 || py >= grid_height_) continue;

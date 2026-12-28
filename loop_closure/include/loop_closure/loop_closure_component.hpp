@@ -1,13 +1,21 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #include <Eigen/Dense>
 
 #include <geometry_msgs/msg/pose.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <nav_msgs/msg/path.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 
@@ -45,14 +53,37 @@ namespace simple_slam {
 
       loop_constraint_pub_ = this->create_publisher<nav_msgs::msg::Odometry>("loop_closure/constraint", rclcpp::QoS(10));
 
+      path_sub_ = this->create_subscription<nav_msgs::msg::Path>(
+          "optimized_path", rclcpp::QoS(10), std::bind(&LoopClosure::pathCallback, this, std::placeholders::_1));
+
       odom_sub_.subscribe(this, "scan_matcher/keyframe_odom");
       cloud_sub_.subscribe(this, "scan_matcher/out_points");
 
       sync_ = std::make_shared<message_filters::Synchronizer<SyncPolicy>>(SyncPolicy(50), odom_sub_, cloud_sub_);
       sync_->registerCallback(std::bind(&LoopClosure::syncCallback, this, std::placeholders::_1, std::placeholders::_2));
+
+      worker_thread_ = std::thread(&LoopClosure::workerLoop, this);
+    }
+
+    ~LoopClosure() override {
+      {
+        std::lock_guard<std::mutex> lock(queue_mtx_);
+        stop_worker_ = true;
+      }
+      queue_cv_.notify_all();
+      if (worker_thread_.joinable()) {
+        worker_thread_.join();
+      }
     }
 
   private:
+    struct PendingKeyframe {
+      int kf_id;
+      rclcpp::Time stamp;
+      Eigen::Matrix4d pose;
+      pcl::PointCloud<pcl::PointXYZ>::Ptr cloud;
+    };
+
     double fitness_score_thresh_;
     std::unique_ptr<LoopClosureCore> core_;
 
@@ -61,7 +92,14 @@ namespace simple_slam {
     message_filters::Subscriber<sensor_msgs::msg::PointCloud2> cloud_sub_;
     std::shared_ptr<message_filters::Synchronizer<SyncPolicy>> sync_;
 
+    rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr loop_constraint_pub_;
+
+    std::mutex queue_mtx_;
+    std::condition_variable queue_cv_;
+    std::deque<PendingKeyframe> pending_queue_;
+    bool stop_worker_ = false;
+    std::thread worker_thread_;
 
     static Eigen::Matrix4d toEigenPose(const geometry_msgs::msg::Pose& p) {
       Eigen::Matrix4d pose   = Eigen::Matrix4d::Identity();
@@ -70,6 +108,21 @@ namespace simple_slam {
       pose(1, 3)             = p.position.y;
       pose(2, 3)             = p.position.z;
       return pose;
+    }
+
+    void pathCallback(const nav_msgs::msg::Path::SharedPtr path_msg) {
+      std::vector<std::pair<int, Eigen::Matrix4d>> optimized_poses;
+      optimized_poses.reserve(path_msg->poses.size());
+      for (const auto& ps : path_msg->poses) {
+        int id = -1;
+        try {
+          id = std::stoi(ps.header.frame_id);
+        } catch (const std::exception&) {
+          continue;
+        }
+        optimized_poses.emplace_back(id, toEigenPose(ps.pose));
+      }
+      core_->updateOptimizedPoses(optimized_poses);
     }
 
     void syncCallback(const nav_msgs::msg::Odometry::ConstSharedPtr& odom_msg, const sensor_msgs::msg::PointCloud2::ConstSharedPtr& cloud_msg) {
@@ -86,32 +139,53 @@ namespace simple_slam {
       }
 
       Eigen::Matrix4d current_pose = toEigenPose(odom_msg->pose.pose);
-
       pcl::PointCloud<pcl::PointXYZ>::Ptr current_cloud(new pcl::PointCloud<pcl::PointXYZ>);
       pcl::fromROSMsg(*cloud_msg, *current_cloud);
 
-      loop_closure_result_t res = core_->addKeyframeAndDetect(kf_id, current_pose, current_cloud);
+      {
+        std::lock_guard<std::mutex> lock(queue_mtx_);
+        if (pending_queue_.size() >= 100) {
+          pending_queue_.pop_front();
+        }
+        pending_queue_.push_back({kf_id, rclcpp::Time(odom_msg->header.stamp), current_pose, std::move(current_cloud)});
+      }
+      queue_cv_.notify_one();
+    }
 
-      switch (res.status) {
-        case LoopClosureStatus::REJECTED_SCORE:
-          RCLCPP_INFO(this->get_logger(), "Loop %d -> %d rejected: rmse=%.3f (thresh=%.3f), inlier=%.2f", res.current_id, res.target_id,
-                      res.inlier_rmse, fitness_score_thresh_, res.inlier_ratio);
-          break;
-        case LoopClosureStatus::REJECTED_Z:
-          RCLCPP_WARN(this->get_logger(), "Rejected Loop Closure: Large Z diff (%f m)", res.relative_pose(2, 3));
-          break;
-        case LoopClosureStatus::DETECTED:
-          RCLCPP_INFO(this->get_logger(), "Loop Closure Detected! %d -> %d (rmse=%.3f, inlier=%.2f)", res.current_id, res.target_id, res.inlier_rmse,
-                      res.inlier_ratio);
-          publishLoopConstraint(res.target_id, res.current_id, res.relative_pose, odom_msg->header.stamp);
-          break;
-        case LoopClosureStatus::NONE:
-        default:
-          break;
+    void workerLoop() {
+      while (true) {
+        PendingKeyframe item;
+        {
+          std::unique_lock<std::mutex> lock(queue_mtx_);
+          queue_cv_.wait(lock, [this]() { return stop_worker_ || !pending_queue_.empty(); });
+          if (stop_worker_) break;
+          item = std::move(pending_queue_.front());
+          pending_queue_.pop_front();
+        }
+
+        loop_closure_result_t res = core_->addKeyframeAndDetect(item.kf_id, item.pose, item.cloud);
+        switch (res.status) {
+          case LoopClosureStatus::REJECTED_SCORE:
+            RCLCPP_INFO(this->get_logger(), "Loop %d -> %d rejected: rmse=%.3f (thresh=%.3f), inlier=%.2f", res.current_id, res.target_id,
+                        res.inlier_rmse, fitness_score_thresh_, res.inlier_ratio);
+            break;
+          case LoopClosureStatus::REJECTED_Z:
+            RCLCPP_WARN(this->get_logger(), "Rejected Loop Closure: Large Z diff (%f m)", res.relative_pose(2, 3));
+            break;
+          case LoopClosureStatus::DETECTED:
+            RCLCPP_INFO(this->get_logger(), "Loop Closure Detected! %d -> %d (rmse=%.3f, inlier=%.2f)", res.current_id, res.target_id,
+                        res.inlier_rmse, res.inlier_ratio);
+            publishLoopConstraint(res.target_id, res.current_id, res.relative_pose, res.inlier_rmse, res.inlier_ratio, item.stamp);
+            break;
+          case LoopClosureStatus::NONE:
+          default:
+            break;
+        }
       }
     }
 
-    void publishLoopConstraint(int target_id, int current_id, const Eigen::Matrix4d& relative_pose, const rclcpp::Time& stamp) {
+    void publishLoopConstraint(int target_id, int current_id, const Eigen::Matrix4d& relative_pose, double inlier_rmse, double inlier_ratio,
+                               const rclcpp::Time& stamp) {
       nav_msgs::msg::Odometry constraint_msg;
       constraint_msg.header.stamp    = stamp;
       constraint_msg.header.frame_id = std::to_string(target_id);
@@ -127,6 +201,10 @@ namespace simple_slam {
       constraint_msg.pose.pose.orientation.y = q.y();
       constraint_msg.pose.pose.orientation.z = q.z();
       constraint_msg.pose.pose.orientation.w = q.w();
+
+      // Encode registration quality for PoseGraphOptimizer dynamic loop covariance scaling
+      constraint_msg.pose.covariance[0] = inlier_rmse;
+      constraint_msg.pose.covariance[1] = inlier_ratio;
 
       loop_constraint_pub_->publish(constraint_msg);
     }

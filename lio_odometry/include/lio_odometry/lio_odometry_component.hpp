@@ -92,6 +92,18 @@ namespace simple_slam {
         RCLCPP_WARN(this->get_logger(), "Invalid T_lidar_imu size. Using identity.");
       }
 
+      // Optional extrinsic T_base_lidar: LiDAR pose expressed in base_link frame [x,y,z,qx,qy,qz,qw]
+      // Defaults to identity for backward compatibility; when set, odom->base_link TF reflects base_link accurately.
+      std::vector<double> bl_ext = param<std::vector<double>>("lio.T_base_lidar", {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0});
+      if (bl_ext.size() == 7) {
+        T_base_lidar_ = gtsam::Pose3(gtsam::Rot3::Quaternion(bl_ext[6], bl_ext[3], bl_ext[4], bl_ext[5]),
+                                     gtsam::Point3(bl_ext[0], bl_ext[1], bl_ext[2]));
+      } else {
+        RCLCPP_WARN(this->get_logger(), "Invalid T_base_lidar size. Using identity.");
+        T_base_lidar_ = gtsam::Pose3();
+      }
+      T_lidar_base_ = T_base_lidar_.inverse();
+
       RCLCPP_INFO(this->get_logger(), "Starting Tightly-Coupled LIO Odometry Node (factor_type: %s)...",
                   cfg.factor_type == FactorType::VGICP ? "VGICP" : "PointToPlane");
 
@@ -126,6 +138,8 @@ namespace simple_slam {
     bool stamp_is_scan_end_;
     int keyframe_id_counter_ = 0;
     int log_count_           = 0;
+    gtsam::Pose3 T_base_lidar_;
+    gtsam::Pose3 T_lidar_base_;
 
     std::unique_ptr<LioCore> core_;
     std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
@@ -264,15 +278,16 @@ namespace simple_slam {
     }
 
     void publishOutputs(const rclcpp::Time& stamp, const lio_output_t& out) {
-      auto q = out.pose.rotation().toQuaternion();
+      const gtsam::Pose3 base_pose = out.pose * T_lidar_base_;
+      auto q                       = base_pose.rotation().toQuaternion();
 
       geometry_msgs::msg::TransformStamped tf_msg;
       tf_msg.header.stamp            = stamp;
       tf_msg.header.frame_id         = odom_frame_id_;
       tf_msg.child_frame_id          = base_frame_id_;
-      tf_msg.transform.translation.x = out.pose.x();
-      tf_msg.transform.translation.y = out.pose.y();
-      tf_msg.transform.translation.z = out.pose.z();
+      tf_msg.transform.translation.x = base_pose.x();
+      tf_msg.transform.translation.y = base_pose.y();
+      tf_msg.transform.translation.z = base_pose.z();
       tf_msg.transform.rotation.x    = q.x();
       tf_msg.transform.rotation.y    = q.y();
       tf_msg.transform.rotation.z    = q.z();
@@ -290,14 +305,15 @@ namespace simple_slam {
         odom_msg.header.stamp            = stamp;
         odom_msg.header.frame_id         = odom_frame_id_;
         odom_msg.child_frame_id          = std::to_string(keyframe_id_counter_++);
-        odom_msg.pose.pose.position.x    = out.pose.x();
-        odom_msg.pose.pose.position.y    = out.pose.y();
-        odom_msg.pose.pose.position.z    = out.pose.z();
+        odom_msg.pose.pose.position.x    = base_pose.x();
+        odom_msg.pose.pose.position.y    = base_pose.y();
+        odom_msg.pose.pose.position.z    = base_pose.z();
         odom_msg.pose.pose.orientation.x = q.x();
         odom_msg.pose.pose.orientation.y = q.y();
         odom_msg.pose.pose.orientation.z = q.z();
         odom_msg.pose.pose.orientation.w = q.w();
         odom_msg.pose.covariance[0]      = out.is_valid ? 0.0 : 9999.0;
+        odom_msg.pose.covariance[1]      = out.is_degenerate ? 1.0 : 0.0;
         keyframe_odom_pub_->publish(odom_msg);
       }
     }
