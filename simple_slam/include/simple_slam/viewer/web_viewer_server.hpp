@@ -380,6 +380,15 @@ namespace simple_slam {
       broadcastText(shared_text, 0xF1);
     }
 
+    void updateDiagnosticsJson(const std::string& diag_json) {
+      auto shared_text = std::make_shared<std::string>(diag_json);
+      {
+        std::lock_guard<std::mutex> lock(state_mtx_);
+        latest_diagnostics_json_ = shared_text;
+      }
+      broadcastText(shared_text, 0xF2);
+    }
+
     void pushLog(const web_log_entry_t& entry) {
       {
         std::lock_guard<std::mutex> lock(state_mtx_);
@@ -677,6 +686,7 @@ namespace simple_slam {
     std::unordered_map<uint8_t, std::shared_ptr<std::vector<uint8_t>>> latest_binary_;
     std::shared_ptr<std::string> latest_pose_json_;
     std::shared_ptr<std::string> latest_system_state_json_;
+    std::shared_ptr<std::string> latest_diagnostics_json_;
     std::deque<web_log_entry_t> log_buffer_;
     std::vector<web_action_def_t> action_defs_;
     std::unordered_map<std::string, ActionHandler> action_handlers_;
@@ -747,6 +757,7 @@ namespace simple_slam {
       std::string logs_json;
       std::shared_ptr<std::string> pose_json;
       std::shared_ptr<std::string> system_state_json;
+      std::shared_ptr<std::string> diagnostics_json;
       std::vector<std::pair<uint8_t, std::shared_ptr<std::vector<uint8_t>>>> binary_layers;
 
       {
@@ -776,6 +787,7 @@ namespace simple_slam {
 
         pose_json         = latest_pose_json_;
         system_state_json = latest_system_state_json_;
+        diagnostics_json  = latest_diagnostics_json_;
         for (const auto& kv : latest_binary_) {
           binary_layers.emplace_back(kv.first, kv.second);
         }
@@ -792,6 +804,13 @@ namespace simple_slam {
         m.is_binary    = false;
         m.coalesce_key = 0xF1;
         m.text_data    = system_state_json;
+        session->enqueue(std::move(m));
+      }
+      if (diagnostics_json) {
+        OutboundMsg m;
+        m.is_binary    = false;
+        m.coalesce_key = 0xF2;
+        m.text_data    = diagnostics_json;
         session->enqueue(std::move(m));
       }
       {

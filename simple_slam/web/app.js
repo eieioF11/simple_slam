@@ -166,7 +166,13 @@
         active3dInfo: "",
         active2dInfo: "",
       },
-      manageSubtab: "maps", // "maps" | "bags" | "params"
+      manageSubtab: "maps", // "maps" | "bags" | "params" | "sensors"
+      diag: {
+        items: [],
+        filterLevel: "ALL",
+        search: "",
+        staleTimeoutSec: 5.0,
+      },
       cfgMgr: {
         dirInitialized: false,
         files: [],
@@ -1348,6 +1354,16 @@
     document.getElementById("jsk-overlay").classList.toggle("hidden", !e.target.checked);
   });
 
+  document.getElementById("layer-sensors").addEventListener("change", (e) => {
+    document.getElementById("sensor-status-pill").classList.toggle("hidden", !e.target.checked);
+  });
+
+  document.getElementById("sensor-status-pill").addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.system.manageSubtab = "sensors";
+    switchTab("manage");
+  });
+
   document.getElementById("jsk-overlay").addEventListener("click", (e) => {
     e.stopPropagation();
     togglePopover("popover-sysmon", "btn-sysmon-panel", () => {
@@ -1575,6 +1591,9 @@
       case "map_list":
         handleMapList(msg);
         break;
+      case "diagnostics":
+        handleDiagnostics(msg);
+        break;
       case "config_list":
         handleConfigList(msg);
         break;
@@ -1633,7 +1652,7 @@
           updateCfgSaveButtons();
         }
         // Refresh actions don't need noisy toasts unless explicitly triggered or failed
-        if ((msg.id === "refresh_topics" || msg.id === "rosbag_list" || msg.id === "map_list" || msg.id === "config_read") && msg.success) {
+        if ((msg.id === "refresh_topics" || msg.id === "rosbag_list" || msg.id === "map_list" || msg.id === "config_read" || msg.id === "diagnostics_clear") && msg.success) {
           break;
         }
         if (msg.id === "config_list" && msg.success && !state.system.cfgMgr.showListToast) {
@@ -3206,6 +3225,7 @@
     document.getElementById("manage-panel-maps").classList.toggle("active", subtab === "maps");
     document.getElementById("manage-panel-bags").classList.toggle("active", subtab === "bags");
     document.getElementById("manage-panel-params").classList.toggle("active", subtab === "params");
+    document.getElementById("manage-panel-sensors").classList.toggle("active", subtab === "sensors");
 
     if (subtab === "maps") {
       requestMapList();
@@ -3217,8 +3237,252 @@
       requestRosbagList();
     } else if (subtab === "params") {
       requestConfigList(false);
+    } else if (subtab === "sensors") {
+      renderDiagnosticsPanel();
     }
   }
+
+  // =========================================================================
+  // 8.8 Sensor Diagnostics (/diagnostics) - 3D Pill & Manage Detail Panel
+  // =========================================================================
+  function diagLevelKey(level) {
+    if (level === 2) return "ERROR";
+    if (level === 1) return "WARN";
+    if (level === 3) return "STALE";
+    return "OK";
+  }
+
+  function diagLevelClass(level) {
+    if (level === 2) return "error";
+    if (level === 1) return "warn";
+    if (level === 3) return "stale";
+    return "ok";
+  }
+
+  function diagSeverityRank(level) {
+    // Higher priority first: ERROR (0) -> WARN (1) -> STALE (2) -> OK (3)
+    if (level === 2) return 0;
+    if (level === 1) return 1;
+    if (level === 3) return 2;
+    return 3;
+  }
+
+  function shortSensorLabel(item) {
+    const hw = (item.hardware_id || "").trim();
+    if (hw) return hw;
+    const raw = (item.name || "sensor").trim();
+    const colon = raw.indexOf(":");
+    if (colon > 0) return raw.slice(0, colon).trim();
+    return raw;
+  }
+
+  function handleDiagnostics(msg) {
+    const diag = state.system.diag;
+    diag.items = Array.isArray(msg.items) ? msg.items : [];
+    if (typeof msg.stale_timeout_sec === "number") {
+      diag.staleTimeoutSec = msg.stale_timeout_sec;
+    }
+    updateSensorStatusIndicators();
+    if (state.activeTab === "manage" && state.system.manageSubtab === "sensors") {
+      renderDiagnosticsPanel();
+    }
+  }
+
+  function updateSensorStatusIndicators() {
+    const items = state.system.diag.items;
+    const pill = document.getElementById("sensor-status-pill");
+    const pillText = document.getElementById("sensor-pill-text");
+    const subDot = document.getElementById("dot-subtab-sensors");
+    if (!pill || !pillText) return;
+
+    pill.classList.remove("waiting", "ok", "warn", "error", "stale");
+    if (subDot) subDot.className = "mini-dot";
+
+    if (items.length === 0) {
+      pill.classList.add("waiting");
+      pillText.textContent = "Sensors: --";
+      pill.title = "/diagnostics 待機中（クリックで詳細を表示）";
+      return;
+    }
+
+    const errors = items.filter((it) => it.level === 2);
+    const warns  = items.filter((it) => it.level === 1);
+    const stales = items.filter((it) => it.level === 3);
+
+    if (errors.length > 0) {
+      const first = errors[0];
+      const lbl = shortSensorLabel(first);
+      const extra = errors.length > 1 ? ` 他${errors.length - 1}件` : "";
+      pill.classList.add("error");
+      pillText.textContent = `${lbl}${extra}: ERROR`;
+      pill.title = errors.map((e) => `[ERROR] ${e.name}: ${e.message || "Error"}`).join("\n");
+      if (subDot) subDot.classList.add("hot");
+    } else if (warns.length > 0) {
+      const first = warns[0];
+      const lbl = shortSensorLabel(first);
+      const extra = warns.length > 1 ? ` 他${warns.length - 1}件` : "";
+      pill.classList.add("warn");
+      pillText.textContent = `${lbl}${extra}: WARN`;
+      pill.title = warns.map((w) => `[WARN] ${w.name}: ${w.message || "Warning"}`).join("\n");
+      if (subDot) subDot.classList.add("warn");
+    } else if (stales.length > 0) {
+      const first = stales[0];
+      const lbl = shortSensorLabel(first);
+      const extra = stales.length > 1 ? ` 他${stales.length - 1}件` : "";
+      pill.classList.add("stale");
+      pillText.textContent = `${lbl}${extra}: STALE`;
+      pill.title = stales.map((s) => `[STALE] ${s.name} (${Number(s.age_sec || 0).toFixed(1)}s ago)`).join("\n");
+      if (subDot) subDot.classList.add("stale");
+    } else {
+      pill.classList.add("ok");
+      pillText.textContent = `Sensors OK (${items.length})`;
+      pill.title = `全 ${items.length} センサー正常（クリックで詳細を表示）`;
+      if (subDot) subDot.classList.add("ok-blue");
+    }
+  }
+
+  function renderDiagnosticsPanel() {
+    const diag = state.system.diag;
+    const summaryEl = document.getElementById("diag-summary");
+    const listEl = document.getElementById("diag-list");
+    if (!summaryEl || !listEl) return;
+
+    const prevScroll = listEl.scrollTop;
+    const items = diag.items;
+
+    let cntOk = 0, cntWarn = 0, cntErr = 0, cntStale = 0;
+    for (const it of items) {
+      if (it.level === 2) cntErr++;
+      else if (it.level === 1) cntWarn++;
+      else if (it.level === 3) cntStale++;
+      else cntOk++;
+    }
+
+    if (items.length === 0) {
+      summaryEl.textContent = "Waiting for /diagnostics topic...";
+      listEl.innerHTML = `<div class="topic-empty">/diagnostics トピックからのメッセージを待機しています...</div>`;
+      return;
+    }
+
+    summaryEl.textContent =
+      `${items.length} sensor(s)  |  OK: ${cntOk}  |  WARN: ${cntWarn}  |  ERROR: ${cntErr}  |  STALE: ${cntStale}`;
+
+    const sorted = items.slice().sort((a, b) => {
+      const r = diagSeverityRank(a.level) - diagSeverityRank(b.level);
+      if (r !== 0) return r;
+      return (a.name || "").localeCompare(b.name || "");
+    });
+
+    const q = diag.search;
+    const lvlFilter = diag.filterLevel;
+    listEl.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    let visible = 0;
+
+    for (const it of sorted) {
+      const lKey = diagLevelKey(it.level);
+      if (lvlFilter !== "ALL" && lKey !== lvlFilter) continue;
+      if (q) {
+        const kvHay = Array.isArray(it.values) ? it.values.map((kv) => `${kv.k} ${kv.v}`).join(" ") : "";
+        const hay = `${it.name || ""} ${it.hardware_id || ""} ${it.message || ""} ${lKey} ${kvHay}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      visible++;
+
+      const cls = diagLevelClass(it.level);
+      const card = document.createElement("div");
+      card.className = `diag-card ${cls}`;
+
+      const head = document.createElement("div");
+      head.className = "diag-card-head";
+
+      const title = document.createElement("div");
+      title.className = "diag-card-title";
+
+      const badge = document.createElement("span");
+      badge.className = `diag-level-badge ${cls}`;
+      badge.textContent = lKey;
+      title.appendChild(badge);
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "diag-name";
+      nameEl.textContent = it.name || "(unnamed)";
+      title.appendChild(nameEl);
+
+      if (it.hardware_id) {
+        const hwEl = document.createElement("span");
+        hwEl.className = "diag-hwid";
+        hwEl.textContent = it.hardware_id;
+        title.appendChild(hwEl);
+      }
+
+      const ageEl = document.createElement("span");
+      ageEl.className = "diag-age";
+      const ageVal = Number(it.age_sec) || 0;
+      ageEl.textContent = it.stale ? `STALE (${ageVal.toFixed(1)}s ago)` : `${ageVal.toFixed(1)}s ago`;
+
+      head.appendChild(title);
+      head.appendChild(ageEl);
+      card.appendChild(head);
+
+      const msgText = (it.message || "").trim();
+      if (msgText || it.level !== 0) {
+        const msgEl = document.createElement("div");
+        msgEl.className = "diag-msg";
+        msgEl.textContent = msgText || (it.stale ? "No recent diagnostics update." : lKey);
+        card.appendChild(msgEl);
+      }
+
+      if (Array.isArray(it.values) && it.values.length > 0) {
+        const grid = document.createElement("div");
+        grid.className = "diag-kv-grid";
+        for (const kv of it.values) {
+          const row = document.createElement("div");
+          row.className = "diag-kv-row";
+          const kEl = document.createElement("span");
+          kEl.className = "diag-kv-key";
+          kEl.textContent = kv.k || "";
+          kEl.title = kv.k || "";
+          const vEl = document.createElement("span");
+          vEl.className = "diag-kv-val";
+          vEl.textContent = kv.v || "";
+          row.appendChild(kEl);
+          row.appendChild(vEl);
+          grid.appendChild(row);
+        }
+        card.appendChild(grid);
+      }
+
+      frag.appendChild(card);
+    }
+
+    if (visible === 0) {
+      const empty = document.createElement("div");
+      empty.className = "topic-empty";
+      empty.textContent = "条件に一致するセンサー情報がありません。";
+      listEl.appendChild(empty);
+    } else {
+      listEl.appendChild(frag);
+    }
+    listEl.scrollTop = prevScroll;
+  }
+
+  document.querySelectorAll("#diag-level-filters .filter-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      state.system.diag.filterLevel = chip.dataset.diagLevel || "ALL";
+      document.querySelectorAll("#diag-level-filters .filter-chip").forEach((c) => c.classList.toggle("active", c === chip));
+      renderDiagnosticsPanel();
+    });
+  });
+
+  document.getElementById("diag-search").addEventListener("input", (e) => {
+    state.system.diag.search = e.target.value.toLowerCase();
+    renderDiagnosticsPanel();
+  });
+
+  document.getElementById("btn-diag-clear").addEventListener("click", () => {
+    sendServerAction("diagnostics_clear", {});
+  });
 
   document.querySelectorAll(".manage-subtab").forEach((btn) => {
     btn.addEventListener("click", () => activateManageSubtab(btn.dataset.subtab));

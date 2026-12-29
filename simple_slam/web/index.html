@@ -252,6 +252,12 @@
         <!-- JSK-style PieChart Overlay HUD on 3D Viewport -->
         <div class="jsk-overlay" id="jsk-overlay" title="Click for detailed System Monitor"></div>
 
+        <!-- Compact Sensor Diagnostics Pill on 3D Viewport (tap to open Manage -> センサー状態) -->
+        <button type="button" class="sensor-pill waiting" id="sensor-status-pill" title="Click to open sensor diagnostics details">
+          <span class="sensor-pill-dot" id="sensor-pill-dot"></span>
+          <span class="sensor-pill-text" id="sensor-pill-text">Sensors: --</span>
+        </button>
+
         <!-- Bottom-Left Compact Telemetry HUD (tap on mobile to collapse/expand) -->
         <div class="hud-telemetry" id="hud-telemetry" title="Tap to toggle compact view">
           <div class="hud-summary" id="hud-summary">0.00, 0.00 &bull; -- fps</div>
@@ -316,6 +322,7 @@
             <label class="ctrl-check"><input type="checkbox" id="layer-floor" checked /> Ground Reference Grid</label>
             <label class="ctrl-check"><input type="checkbox" id="layer-axes" checked /> TF Axes (map / base / odom)</label>
             <label class="ctrl-check"><input type="checkbox" id="layer-jsk" checked /> JSK PieChart Overlay</label>
+            <label class="ctrl-check"><input type="checkbox" id="layer-sensors" checked /> Sensor Status Badge</label>
             <div class="ctrl-divider"></div>
             <div class="ctrl-hint">
               PC: Left Rotate &bull; Right/Shift Pan &bull; Wheel Zoom<br />
@@ -351,12 +358,16 @@
         <div class="log-list" id="log-list-full"></div>
       </section>
 
-      <!-- Unified Management Tab (Saved Maps + Rosbags + YAML Parameters) -->
+      <!-- Unified Management Tab (Saved Maps + Rosbags + YAML Parameters + Sensor Diagnostics) -->
       <section class="view-pane" id="pane-manage">
         <div class="manage-subtabs" role="tablist">
           <button class="manage-subtab active" id="subtab-maps" data-subtab="maps">Maps 管理</button>
           <button class="manage-subtab" id="subtab-bags" data-subtab="bags">Rosbags 管理</button>
           <button class="manage-subtab" id="subtab-params" data-subtab="params">Parameters (YAML)</button>
+          <button class="manage-subtab" id="subtab-sensors" data-subtab="sensors">
+            <span class="mini-dot" id="dot-subtab-sensors"></span>
+            <span>センサー状態</span>
+          </button>
         </div>
 
         <!-- Sub-panel 0: Saved Maps Management (3D PCD + 2D PGM Preview & Delete) -->
@@ -478,6 +489,27 @@
 
           <div class="cfg-raw-wrap hidden" id="cfg-raw-wrap">
             <textarea id="cfg-raw-editor" class="cfg-raw-editor" spellcheck="false"></textarea>
+          </div>
+        </div>
+
+        <!-- Sub-panel 3: Sensor Diagnostics (/diagnostics) -->
+        <div class="manage-subpane" id="manage-panel-sensors">
+          <div class="bagmgr-toolbar">
+            <div class="bagmgr-actions-row">
+              <div class="log-filters" id="diag-level-filters">
+                <button class="filter-chip active" data-diag-level="ALL">ALL</button>
+                <button class="filter-chip" data-diag-level="ERROR">ERROR</button>
+                <button class="filter-chip" data-diag-level="WARN">WARN</button>
+                <button class="filter-chip" data-diag-level="STALE">STALE</button>
+                <button class="filter-chip" data-diag-level="OK">OK</button>
+              </div>
+              <input type="text" id="diag-search" class="log-search" placeholder="Filter sensor name / hardware_id / message..." />
+              <button class="mini-btn" id="btn-diag-clear" title="Clear cached sensor entries">Clear</button>
+            </div>
+            <div class="bagmgr-summary" id="diag-summary">Waiting for /diagnostics topic...</div>
+          </div>
+          <div class="diag-list" id="diag-list">
+            <div class="topic-empty">/diagnostics トピックからのメッセージを待機しています...</div>
           </div>
         </div>
       </section>

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <iomanip>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -18,6 +19,7 @@
 #include <Eigen/Dense>
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/path.hpp>
@@ -139,6 +141,9 @@ namespace simple_slam {
       rosout_sub_ = this->create_subscription<rcl_interfaces::msg::Log>(
           "/rosout", rclcpp::QoS(50), std::bind(&WebViewer::rosoutCallback, this, std::placeholders::_1));
 
+      diagnostics_sub_ = this->create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
+          "/diagnostics", rclcpp::QoS(50), std::bind(&WebViewer::diagnosticsCallback, this, std::placeholders::_1));
+
       viewer_registry_pub_ = this->create_publisher<std_msgs::msg::String>("/web_viewer/registry", rclcpp::QoS(10));
       viewer_registry_sub_ = this->create_subscription<std_msgs::msg::String>(
           "/web_viewer/registry", rclcpp::QoS(10), [this](const std_msgs::msg::String::SharedPtr msg) {
@@ -160,8 +165,9 @@ namespace simple_slam {
       pose_timer_      = this->create_wall_timer(pose_period, std::bind(&WebViewer::publishPoseAndStats, this));
       system_timer_    = this->create_wall_timer(std::chrono::seconds(1), std::bind(&WebViewer::publishSystemState, this));
 
-      // 初回システム状態をキャッシュしておく
+      // 初回システム状態・診断状態をキャッシュしておく
       publishSystemState();
+      publishDiagnosticsSnapshot(true);
 
       if (!server_->start()) {
         RCLCPP_ERROR(this->get_logger(), "Failed to start Web Viewer HTTP/WebSocket server on %s:%u", server_cfg.host.c_str(), server_cfg.port);
@@ -267,6 +273,19 @@ namespace simple_slam {
     std::atomic<size_t> path_pt_count_{0};
     int tf_warn_cnt_ = 0;
 
+    struct diag_item_t {
+      uint8_t level = 0; // 0=OK, 1=WARN, 2=ERROR, 3=STALE
+      std::string name;
+      std::string hardware_id;
+      std::string message;
+      std::vector<std::pair<std::string, std::string>> values;
+      std::chrono::steady_clock::time_point last_seen;
+    };
+    std::mutex diag_mtx_;
+    std::map<std::string, diag_item_t> diagnostics_map_;
+    std::chrono::steady_clock::time_point last_diag_broadcast_{};
+    double diag_stale_timeout_sec_ = 5.0;
+
     std::unique_ptr<WebViewerServer> server_;
     std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
     std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
@@ -279,6 +298,7 @@ namespace simple_slam {
     rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
     rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr grid_map_sub_;
     rclcpp::Subscription<rcl_interfaces::msg::Log>::SharedPtr rosout_sub_;
+    rclcpp::Subscription<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_sub_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr viewer_registry_pub_;
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr viewer_registry_sub_;
     rclcpp::TimerBase::SharedPtr pose_timer_;
@@ -490,9 +510,25 @@ namespace simple_slam {
                                 if (tf_buffer_) {
                                   tf_buffer_->clear();
                                 }
+                                {
+                                  std::lock_guard<std::mutex> lock(diag_mtx_);
+                                  diagnostics_map_.clear();
+                                }
+                                publishDiagnosticsSnapshot(true);
                                 server_->clearVisualState();
                                 RCLCPP_INFO(this->get_logger(), "Web Viewer display state cleared.");
                                 respond(true, "Viewer cleared.");
+                              });
+
+      // 3.6 診断ステータス履歴クリア
+      server_->registerAction({"diagnostics_clear", "Clear Diagnostics", "default", "system"},
+                              [this](const std::string& /*raw_json*/, WebViewerServer::ActionResponder respond) {
+                                {
+                                  std::lock_guard<std::mutex> lock(diag_mtx_);
+                                  diagnostics_map_.clear();
+                                }
+                                publishDiagnosticsSnapshot(true);
+                                respond(true, "Diagnostics cleared.");
                               });
 
       // 4. Rosbag 記録開始
@@ -1098,6 +1134,75 @@ namespace simple_slam {
       ss << "]}";
 
       server_->updateSystemStateJson(ss.str());
+      publishDiagnosticsSnapshot(false);
+    }
+
+    void diagnosticsCallback(const diagnostic_msgs::msg::DiagnosticArray::SharedPtr msg) {
+      if (shutting_down_ || !server_ || !msg) return;
+      auto now           = std::chrono::steady_clock::now();
+      bool level_changed = false;
+      {
+        std::lock_guard<std::mutex> lock(diag_mtx_);
+        for (const auto& st : msg->status) {
+          if (st.name.empty()) continue;
+          auto it = diagnostics_map_.find(st.name);
+          if (it == diagnostics_map_.end() || it->second.level != st.level || it->second.message != st.message) {
+            level_changed = true;
+          }
+          diag_item_t item;
+          item.level       = static_cast<uint8_t>(st.level);
+          item.name        = st.name;
+          item.hardware_id = st.hardware_id;
+          item.message     = st.message;
+          item.values.reserve(st.values.size());
+          for (const auto& kv : st.values) {
+            item.values.emplace_back(kv.key, kv.value);
+          }
+          item.last_seen           = now;
+          diagnostics_map_[st.name] = std::move(item);
+        }
+      }
+      publishDiagnosticsSnapshot(level_changed);
+    }
+
+    void publishDiagnosticsSnapshot(bool force) {
+      if (!server_) return;
+      auto now = std::chrono::steady_clock::now();
+      std::vector<diag_item_t> items;
+      {
+        std::lock_guard<std::mutex> lock(diag_mtx_);
+        if (!force && last_diag_broadcast_.time_since_epoch().count() > 0 &&
+            std::chrono::duration<double>(now - last_diag_broadcast_).count() < 0.5) {
+          return;
+        }
+        last_diag_broadcast_ = now;
+        items.reserve(diagnostics_map_.size());
+        for (const auto& kv : diagnostics_map_) {
+          items.push_back(kv.second);
+        }
+      }
+
+      std::ostringstream ss;
+      ss << std::fixed << std::setprecision(1);
+      ss << "{\"type\":\"diagnostics\",\"stale_timeout_sec\":" << diag_stale_timeout_sec_ << ",\"items\":[";
+      for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) ss << ",";
+        const auto& it   = items[i];
+        double age_sec   = std::max(0.0, std::chrono::duration<double>(now - it.last_seen).count());
+        bool is_stale    = (it.level == 3) || (age_sec > diag_stale_timeout_sec_);
+        uint8_t eff_lvl  = is_stale ? 3 : it.level;
+        ss << "{\"name\":\"" << escapeJsonString(it.name) << "\",\"hardware_id\":\"" << escapeJsonString(it.hardware_id)
+           << "\",\"level\":" << static_cast<int>(eff_lvl) << ",\"raw_level\":" << static_cast<int>(it.level)
+           << ",\"stale\":" << (is_stale ? "true" : "false") << ",\"age_sec\":" << age_sec << ",\"message\":\""
+           << escapeJsonString(it.message) << "\",\"values\":[";
+        for (size_t j = 0; j < it.values.size(); ++j) {
+          if (j > 0) ss << ",";
+          ss << "{\"k\":\"" << escapeJsonString(it.values[j].first) << "\",\"v\":\"" << escapeJsonString(it.values[j].second) << "\"}";
+        }
+        ss << "]}";
+      }
+      ss << "]}";
+      server_->updateDiagnosticsJson(ss.str());
     }
 
     void publishRosbagList(const std::string& dir_override = "") {
