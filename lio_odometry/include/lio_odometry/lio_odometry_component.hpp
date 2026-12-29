@@ -32,6 +32,13 @@ namespace simple_slam {
       min_range_         = param<double>("lio.min_range", 0.5);
       max_range_         = param<double>("lio.max_range", 50.0);
       stamp_is_scan_end_ = param<bool>("lio.stamp_is_scan_end", false);
+      crop_box_enable_   = param<bool>("lio.crop_box.enable", false);
+      crop_min_x_        = param<double>("lio.crop_box.min_x", -0.6);
+      crop_max_x_        = param<double>("lio.crop_box.max_x", 0.6);
+      crop_min_y_        = param<double>("lio.crop_box.min_y", -0.5);
+      crop_max_y_        = param<double>("lio.crop_box.max_y", 0.5);
+      crop_min_z_        = param<double>("lio.crop_box.min_z", -0.6);
+      crop_max_z_        = param<double>("lio.crop_box.max_z", 0.3);
       double pub_rate    = param<double>("lio.local_map.publish_rate", 1.0);
       if (pub_rate <= 0.0) {
         pub_rate = 1.0;
@@ -45,17 +52,19 @@ namespace simple_slam {
       cfg.local_map_voxel_size  = param<double>("lio.local_map_voxel_size", 0.25);
       cfg.vgicp_voxel_size      = param<double>("lio.vgicp.voxel_size", 0.5);
       cfg.vgicp_num_neighbors   = param<int>("lio.vgicp.num_neighbors", 10);
-      cfg.vgicp_lru_horizon     = param<int>("lio.vgicp.lru_horizon", 100);
-      cfg.vgicp_lru_clear_cycle = param<int>("lio.vgicp.lru_clear_cycle", 10);
-      cfg.vgicp_search_offsets  = param<int>("lio.vgicp.search_offsets", 7);
+      cfg.vgicp_lru_horizon      = param<int>("lio.vgicp.lru_horizon", 100);
+      cfg.vgicp_lru_clear_cycle  = param<int>("lio.vgicp.lru_clear_cycle", 10);
+      cfg.vgicp_search_offsets   = param<int>("lio.vgicp.search_offsets", 7);
+      cfg.vgicp_min_voxel_points = param<int>("lio.vgicp.min_voxel_points", 3);
 
-      cfg.max_correspondences  = param<int>("lio.max_correspondences", 400);
-      cfg.min_correspondences  = param<int>("lio.min_correspondences", 20);
-      cfg.num_threads          = param<int>("lio.num_threads", 4);
-      cfg.opt_outer_iterations = param<int>("lio.opt_outer_iterations", 4);
-      cfg.max_plane_dist       = param<double>("lio.max_plane_dist", 1.0);
-      cfg.plane_fit_thresh     = param<double>("lio.plane_fit_thresh", 0.15);
-      cfg.enable_deskew        = param<bool>("lio.enable_deskew", true);
+      cfg.max_correspondences   = param<int>("lio.max_correspondences", 400);
+      cfg.min_correspondences   = param<int>("lio.min_correspondences", 20);
+      cfg.num_threads           = param<int>("lio.num_threads", 4);
+      cfg.opt_outer_iterations  = param<int>("lio.opt_outer_iterations", 4);
+      cfg.max_plane_dist        = param<double>("lio.max_plane_dist", 1.0);
+      cfg.plane_fit_thresh      = param<double>("lio.plane_fit_thresh", 0.15);
+      cfg.enable_deskew         = param<bool>("lio.enable_deskew", true);
+      cfg.use_aggregated_factor = param<bool>("lio.use_aggregated_factor", true);
 
       cfg.kf_min_trans          = param<double>("lio.keyframe.min_trans", 0.5);
       cfg.kf_min_rot            = param<double>("lio.keyframe.min_rot", 0.3);
@@ -63,17 +72,21 @@ namespace simple_slam {
       cfg.map_update_min_rot    = param<double>("lio.local_map.update_min_rot", 0.15);
       cfg.local_map_window_size = static_cast<size_t>(param<int>("lio.local_map.window_size", 20));
 
-      cfg.imu_acc_scale    = param<double>("lio.imu_acc_scale", 1.0);
-      cfg.imu_gyro_scale   = param<double>("lio.imu_gyro_scale", 1.0);
-      cfg.gravity_norm     = param<double>("lio.gravity", 9.81);
-      cfg.init_imu_samples = param<int>("lio.init_imu_samples", 50);
+      cfg.imu_acc_scale                = param<double>("lio.imu_acc_scale", 1.0);
+      cfg.imu_gyro_scale               = param<double>("lio.imu_gyro_scale", 1.0);
+      cfg.imu_time_offset              = param<double>("lio.imu_time_offset", 0.0);
+      cfg.auto_gravity_scale           = param<bool>("lio.auto_gravity_scale", true);
+      cfg.use_imu_orientation_attitude = param<bool>("lio.use_imu_orientation_attitude", false);
+      cfg.gravity_norm                 = param<double>("lio.gravity", 9.81);
+      cfg.init_imu_samples             = param<int>("lio.init_imu_samples", 50);
 
-      cfg.acc_noise      = param<double>("lio.imu.acc_noise", 0.15);
-      cfg.gyro_noise     = param<double>("lio.imu.gyro_noise", 0.02);
-      cfg.acc_bias_rw    = param<double>("lio.imu.acc_bias_rw", 0.005);
-      cfg.gyro_bias_rw   = param<double>("lio.imu.gyro_bias_rw", 0.0005);
-      cfg.lidar_pt_sigma = param<double>("lio.lidar_point_sigma", 0.02);
-      cfg.vgicp_sigma    = param<double>("lio.vgicp.sigma", 0.5);
+      cfg.acc_noise         = param<double>("lio.imu.acc_noise", 0.15);
+      cfg.gyro_noise        = param<double>("lio.imu.gyro_noise", 0.02);
+      cfg.acc_bias_rw       = param<double>("lio.imu.acc_bias_rw", 0.005);
+      cfg.gyro_bias_rw      = param<double>("lio.imu.gyro_bias_rw", 0.0005);
+      cfg.lidar_pt_sigma    = param<double>("lio.lidar_point_sigma", 0.02);
+      cfg.vgicp_sigma       = param<double>("lio.vgicp.sigma", 0.5);
+      cfg.range_sigma_slope = param<double>("lio.range_sigma_slope", 0.02);
 
       cfg.max_acc_bias               = param<double>("lio.max_acc_bias", 3.0);
       cfg.max_gyro_bias              = param<double>("lio.max_gyro_bias", 0.5);
@@ -144,6 +157,10 @@ namespace simple_slam {
     std::string odom_frame_id_, base_frame_id_;
     double min_range_, max_range_;
     bool stamp_is_scan_end_;
+    bool crop_box_enable_ = false;
+    double crop_min_x_ = -0.6, crop_max_x_ = 0.6;
+    double crop_min_y_ = -0.5, crop_max_y_ = 0.5;
+    double crop_min_z_ = -0.6, crop_max_z_ = 0.3;
     int keyframe_id_counter_ = 0;
     int log_count_           = 0;
     gtsam::Pose3 T_base_lidar_;
@@ -169,6 +186,13 @@ namespace simple_slam {
       imu.timestamp = toSec(msg->header.stamp);
       imu.acc       = Eigen::Vector3d(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z);
       imu.gyro      = Eigen::Vector3d(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z);
+      if (msg->orientation_covariance[0] >= 0.0) {
+        Eigen::Quaterniond q(msg->orientation.w, msg->orientation.x, msg->orientation.y, msg->orientation.z);
+        if (q.coeffs().allFinite() && q.norm() > 0.5) {
+          imu.has_orientation = true;
+          imu.orientation     = q.normalized();
+        }
+      }
       core_->pushImu(imu);
       handleOutputs(core_->process());
     }
@@ -192,8 +216,8 @@ namespace simple_slam {
           RCLCPP_WARN(this->get_logger(), "%s", out.warning_msg.c_str());
         }
         if (out.is_init) {
-          RCLCPP_INFO(this->get_logger(), "Tightly-Coupled LIO Initialized! Roll=%.3f, Pitch=%.3f, |acc|=%.3f", out.init_roll, out.init_pitch,
-                      out.init_acc);
+          RCLCPP_INFO(this->get_logger(), "Tightly-Coupled LIO Initialized! Roll=%.3f, Pitch=%.3f, |acc|=%.3f, acc_scale=%.5f", out.init_roll,
+                      out.init_pitch, out.init_acc, out.calibrated_acc_scale);
         } else if (++log_count_ % 10 == 0) {
           auto ypr = out.pose.rotation().ypr();
           RCLCPP_INFO(this->get_logger(), "Pos=(%.2f, %.2f, %.2f), YPR=(%.2f, %.2f, %.2f), |v|=%.2f, imu_dt=%.3f, corresp=%d%s%s%s", out.pose.x(),
@@ -248,6 +272,10 @@ namespace simple_slam {
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) continue;
         float r2 = x * x + y * y + z * z;
         if (r2 < min_r2 || r2 > max_r2) continue;
+        if (crop_box_enable_ && x >= crop_min_x_ && x <= crop_max_x_ && y >= crop_min_y_ && y <= crop_max_y_ &&
+            z >= crop_min_z_ && z <= crop_max_z_) {
+          continue;
+        }
 
         double t_val = 0.0;
         if (t_off >= 0) {

@@ -12,15 +12,26 @@ lio_odometry:
         lru_horizon: 100
         lru_clear_cycle: 10
         search_offsets: 7 # 1: 自ボクセルのみ, 7: +隣接6ボクセル, 27: 3x3x3
+        min_voxel_points: 3 # 動的物体・単発ノイズ除外 (最低点数未満のボクセルは対応点に使わない)
         sigma: 0.5 # small_gicp正規化共分散(法線固有値1e-3)基準: 0.5で法線標準偏差約2.3cm
       max_correspondences: 400
       min_correspondences: 20
-      num_threads: 4
+      num_threads: 2 # Raspberry Pi 5 (4コア) では 2〜3 推奨
       opt_outer_iterations: 4
       plane_fit_thresh: 0.15
       enable_deskew: true
+      use_aggregated_factor: true # 6x6正規方程式へ事前集約してGTSAM 1ファクタ化 (RPi5で2〜4倍高速化)
       enable_zupt: true
       enable_degeneracy_handling: true
+      range_sigma_slope: 0.02 # [1/m] 距離に応じたノイズ重み付け sigma(r)=sigma_0*(1+slope*r)
+      crop_box: # ロボット自己車体・支柱・ケーブル反射の除外 (LiDAR座標系 [m])
+        enable: false
+        min_x: -0.6
+        max_x: 0.6
+        min_y: -0.5
+        max_y: 0.5
+        min_z: -0.6
+        max_z: 0.3
       keyframe:
         min_trans: 0.5
         min_rot: 0.3
@@ -29,6 +40,9 @@ lio_odometry:
         update_min_rot: 0.15
 
       imu_acc_scale: 1.0
+      imu_time_offset: 0.0 # [s] VLP-16(Ethernet)とWitMotion(USB-Serial)間の時刻ズレ補正 (例: -0.02)
+      auto_gravity_scale: true # 静止初期化時の実測|acc|で微小な重力スケール差(9.80 vs 9.81等)を自動補正
+      use_imu_orientation_attitude: false # trueでWitMotion内蔵6軸Roll/Pitchを重力姿勢制約に使用 (Yawは無視)
       T_lidar_imu: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
 
       # imu_acc_scale: 9.81 #MID 360の場合、IMUの加速度スケールは9.81

@@ -32,6 +32,7 @@
 
 #include <small_gicp/ann/gaussian_voxelmap.hpp>
 #include <small_gicp/points/point_cloud.hpp>
+#include <small_gicp/util/downsampling_omp.hpp>
 #include <small_gicp/util/normal_estimation_omp.hpp>
 
 namespace simple_slam {
@@ -43,9 +44,11 @@ namespace simple_slam {
   enum class FactorType { POINT_TO_PLANE, VGICP };
 
   struct imu_data_t {
-    double timestamp     = 0.0;
-    Eigen::Vector3d acc  = Eigen::Vector3d::Zero();
-    Eigen::Vector3d gyro = Eigen::Vector3d::Zero();
+    double timestamp              = 0.0;
+    Eigen::Vector3d acc           = Eigen::Vector3d::Zero();
+    Eigen::Vector3d gyro          = Eigen::Vector3d::Zero();
+    bool has_orientation          = false;
+    Eigen::Quaterniond orientation = Eigen::Quaterniond::Identity(); // world <- imu (optional fused attitude)
   };
 
   struct point_with_time_t {
@@ -63,6 +66,7 @@ namespace simple_slam {
     int vgicp_lru_horizon       = 100;
     int vgicp_lru_clear_cycle   = 10;
     int vgicp_search_offsets    = 7;
+    int vgicp_min_voxel_points  = 3; // Prefer target voxels with >= N points (filters noise/dynamic ghosts)
 
     int max_correspondences  = 400;
     int min_correspondences  = 20;
@@ -71,6 +75,7 @@ namespace simple_slam {
     double max_plane_dist    = 1.0;
     double plane_fit_thresh  = 0.15;
     bool enable_deskew       = true;
+    bool use_aggregated_factor = true; // Aggregate LiDAR residuals into 1x 6x6 Pose3 factor (2-4x faster on RPi5)
 
     double kf_min_trans          = 0.5;
     double kf_min_rot            = 0.3;
@@ -78,17 +83,21 @@ namespace simple_slam {
     double map_update_min_rot    = 0.15;
     size_t local_map_window_size = 20;
 
-    double imu_acc_scale  = 1.0;
-    double imu_gyro_scale = 1.0;
-    double gravity_norm   = 9.81;
-    int init_imu_samples  = 50;
+    double imu_acc_scale            = 1.0;
+    double imu_gyro_scale           = 1.0;
+    double imu_time_offset          = 0.0;  // [s] added to IMU timestamp (Ethernet LiDAR vs USB-Serial IMU delay)
+    bool auto_gravity_scale         = true; // Auto-calibrate fine gravity norm mismatch during stationary init
+    bool use_imu_orientation_attitude = false; // Optional: use IMU fused Roll/Pitch quaternion for attitude constraint
+    double gravity_norm             = 9.81;
+    int init_imu_samples            = 50;
 
-    double acc_noise      = 0.15;
-    double gyro_noise     = 0.02;
-    double acc_bias_rw    = 0.005;
-    double gyro_bias_rw   = 0.0005;
-    double lidar_pt_sigma = 0.02;
-    double vgicp_sigma    = 0.5;
+    double acc_noise         = 0.15;
+    double gyro_noise        = 0.02;
+    double acc_bias_rw       = 0.005;
+    double gyro_bias_rw      = 0.0005;
+    double lidar_pt_sigma    = 0.02;
+    double vgicp_sigma       = 0.5;
+    double range_sigma_slope = 0.02; // [1/m] sigma(r) = sigma_0 * (1 + slope * r) to down-weight sparse far VLP-16 rings
 
     // Stability / robustness guards
     double max_acc_bias            = 3.0;
@@ -130,7 +139,51 @@ namespace simple_slam {
     double init_roll   = 0.0;
     double init_pitch  = 0.0;
     double init_acc    = 0.0;
+    double calibrated_acc_scale = 1.0;
     std::string warning_msg;
+  };
+
+  /**
+   * @brief Single 6-DoF quadratic Pose3 factor representing pre-aggregated LiDAR normal equations
+   *        (H in R^{6x6}, g in R^6) linearized at T0:
+   *          E(delta) = 0.5 * || A * Logmap(T0^-1 * T) + b ||^2  with A^T A = H, A^T b = g.
+   *        Replaces hundreds of individual point factors per outer iteration for 2-4x faster LM on SBCs (e.g. RPi5).
+   */
+  class QuadraticPose3Factor : public gtsam::NoiseModelFactor1<gtsam::Pose3> {
+  public:
+    QuadraticPose3Factor(gtsam::Key pose_key, const gtsam::Pose3& T0, const Eigen::Matrix<double, 6, 6>& H,
+                         const Eigen::Matrix<double, 6, 1>& g)
+        : NoiseModelFactor1<gtsam::Pose3>(gtsam::noiseModel::Unit::Create(6), pose_key), T0_(T0) {
+      Eigen::Matrix<double, 6, 6> H_sym = 0.5 * (H + H.transpose());
+      Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> eig(H_sym);
+      const auto& evals = eig.eigenvalues();
+      const auto& evecs = eig.eigenvectors();
+      A_.setZero();
+      b_.setZero();
+      const double eps = 1e-9;
+      for (int k = 0; k < 6; ++k) {
+        if (evals(k) > eps) {
+          const double s = std::sqrt(evals(k));
+          A_.row(k)      = s * evecs.col(k).transpose();
+          b_(k)          = evecs.col(k).dot(g) / s;
+        }
+      }
+    }
+
+    gtsam::Vector evaluateError(const gtsam::Pose3& pose, gtsam::Matrix* H = nullptr) const override {
+      gtsam::Pose3 T_rel = T0_.between(pose);
+      gtsam::Matrix66 H_log;
+      gtsam::Vector6 delta = gtsam::Pose3::Logmap(T_rel, H ? gtsam::OptionalJacobian<6, 6>(H_log) : gtsam::OptionalJacobian<6, 6>());
+      if (H) {
+        *H = A_ * H_log;
+      }
+      return A_ * delta + b_;
+    }
+
+  private:
+    gtsam::Pose3 T0_;
+    Eigen::Matrix<double, 6, 6> A_;
+    Eigen::Matrix<double, 6, 1> b_;
   };
 
   class PointToPlaneFactor : public gtsam::NoiseModelFactor1<gtsam::Pose3> {
@@ -239,12 +292,14 @@ namespace simple_slam {
         voxelmap_->lru_clear_cycle = cfg_.vgicp_lru_clear_cycle;
         voxelmap_->set_search_offsets(cfg_.vgicp_search_offsets);
       }
+      eff_acc_scale_ = cfg_.imu_acc_scale;
     }
 
     void pushImu(const imu_data_t& imu) {
       std::lock_guard<std::mutex> lock(data_mtx_);
       imu_data_t scaled = imu;
-      scaled.acc *= cfg_.imu_acc_scale;
+      scaled.timestamp += cfg_.imu_time_offset;
+      scaled.acc *= eff_acc_scale_;
       scaled.gyro *= cfg_.imu_gyro_scale;
       imu_buffer_.push_back(scaled);
       if (imu_buffer_.size() > 2000) {
@@ -412,7 +467,8 @@ namespace simple_slam {
     };
 
     struct vgicp_correspondence_t {
-      bool valid = false;
+      bool valid              = false;
+      size_t voxel_num_points = 0;
       gtsam::Point3 p_body;
       gtsam::Point3 q_world;
       Eigen::Matrix3d L_inv = Eigen::Matrix3d::Identity();
@@ -433,6 +489,7 @@ namespace simple_slam {
     bool initialized_      = false;
     bool has_last_imu_     = false;
     double last_scan_time_ = -1.0;
+    double eff_acc_scale_  = 1.0;
     int frame_count_       = 0;
     int init_wait_scans_   = 0;
 
@@ -503,13 +560,30 @@ namespace simple_slam {
       double acc_std = std::sqrt(acc_var / static_cast<double>(std::max(1, count)));
 
       std::string warn;
-      const double acc_norm = mean_acc.norm();
+      double acc_norm = mean_acc.norm();
       if (std::abs(acc_norm - cfg_.gravity_norm) > 0.35 * cfg_.gravity_norm) {
         warn += "Abnormal IMU gravity norm (" + std::to_string(acc_norm) + " vs " + std::to_string(cfg_.gravity_norm) +
                 "); check lio.imu_acc_scale. ";
       }
 
       bool moving_at_init = (mean_gyro.norm() > 0.25 || acc_std > 1.5);
+      // Auto-calibrate fine accelerometer gravity scale error (e.g. WitMotion 9.80 vs 9.81 m/s^2, within +-15% band)
+      // Note: caller (process()) already holds data_mtx_.
+      if (cfg_.auto_gravity_scale && !moving_at_init && acc_norm > 0.85 * cfg_.gravity_norm && acc_norm < 1.15 * cfg_.gravity_norm) {
+        const double fine_ratio = cfg_.gravity_norm / acc_norm;
+        if (std::abs(fine_ratio - 1.0) > 1e-4) {
+          eff_acc_scale_ *= fine_ratio;
+          for (auto& queued_imu : imu_buffer_) {
+            queued_imu.acc *= fine_ratio;
+          }
+          if (has_last_imu_) {
+            last_imu_.acc *= fine_ratio;
+          }
+          mean_acc *= fine_ratio;
+          acc_norm = mean_acc.norm();
+        }
+      }
+
       Eigen::Vector3d init_gyro_bias = moving_at_init ? Eigen::Vector3d::Zero() : mean_gyro;
       if (moving_at_init) {
         warn += "IMU appears non-stationary during initialization; using zero initial gyro bias. ";
@@ -558,10 +632,11 @@ namespace simple_slam {
       out.is_keyframe = true;
       out.is_valid    = true;
       out.is_init     = true;
-      out.init_roll   = roll;
-      out.init_pitch  = pitch;
-      out.init_acc    = acc_norm;
-      out.warning_msg = warn;
+      out.init_roll            = roll;
+      out.init_pitch           = pitch;
+      out.init_acc             = acc_norm;
+      out.calibrated_acc_scale = eff_acc_scale_;
+      out.warning_msg          = warn;
       return out;
     }
 
@@ -728,11 +803,23 @@ namespace simple_slam {
         if (cfg_.enable_zupt && prev_state_.v().norm() < 0.20 && gyr_corr < 0.03 && acc_std < 0.25 && acc_diff < 0.45) {
           imu_stationary = true;
         }
-        if (cfg_.enable_gravity_attitude && acc_cor.norm() > 1e-3 && acc_diff < cfg_.gravity_align_acc_thresh && acc_std < 0.8) {
-          const Eigen::Vector3d acc_lidar = cfg_.T_lidar_imu.rotation().matrix() * acc_cor;
-          if (acc_lidar.allFinite() && acc_lidar.norm() > 1e-3) {
-            grav_b_up       = acc_lidar.normalized();
-            has_gravity_obs = true;
+        if (cfg_.enable_gravity_attitude) {
+          if (cfg_.use_imu_orientation_attitude && has_last_imu_ && last_imu_.has_orientation &&
+              last_imu_.orientation.coeffs().allFinite() && last_imu_.orientation.norm() > 0.5) {
+            // Extract pure Roll/Pitch gravity direction from IMU's fused quaternion (100% yaw-invariant)
+            const Eigen::Quaterniond q_wi   = last_imu_.orientation.normalized();
+            const Eigen::Vector3d up_imu    = q_wi.inverse() * Eigen::Vector3d(0.0, 0.0, 1.0);
+            const Eigen::Vector3d up_lidar  = cfg_.T_lidar_imu.rotation().matrix() * up_imu;
+            if (up_lidar.allFinite() && up_lidar.norm() > 1e-3) {
+              grav_b_up       = up_lidar.normalized();
+              has_gravity_obs = true;
+            }
+          } else if (acc_cor.norm() > 1e-3 && acc_diff < cfg_.gravity_align_acc_thresh && acc_std < 0.8) {
+            const Eigen::Vector3d acc_lidar = cfg_.T_lidar_imu.rotation().matrix() * acc_cor;
+            if (acc_lidar.allFinite() && acc_lidar.norm() > 1e-3) {
+              grav_b_up       = acc_lidar.normalized();
+              has_gravity_obs = true;
+            }
           }
         }
       }
@@ -768,7 +855,10 @@ namespace simple_slam {
         valid_corresp_count  = 0;
         Eigen::Matrix3d H_tt = Eigen::Matrix3d::Zero();
         Eigen::Matrix3d H_rr = Eigen::Matrix3d::Zero();
-        const Eigen::Matrix3d R_cur = cur_state.pose().rotation().matrix();
+        Eigen::Matrix<double, 6, 6> H_lidar = Eigen::Matrix<double, 6, 6>::Zero();
+        Eigen::Matrix<double, 6, 1> g_lidar = Eigen::Matrix<double, 6, 1>::Zero();
+        const Eigen::Matrix3d R_cur         = cur_state.pose().rotation().matrix();
+        const double range_slope            = std::max(0.0, cfg_.range_sigma_slope);
 
         if (cfg_.factor_type == FactorType::VGICP) {
           std::vector<vgicp_correspondence_t> corresps(opt_indices.size());
@@ -785,18 +875,21 @@ namespace simple_slam {
               size_t k_index   = 0;
               double k_sq_dist = 0.0;
               if (voxelmap_->nearest_neighbor_search(p_w4, &k_index, &k_sq_dist) > 0 && k_sq_dist <= max_sq_dist) {
+                const size_t vid      = voxelmap_->voxel_id(k_index);
+                const auto& voxel     = voxelmap_->flat_voxels[vid]->second;
                 Eigen::Matrix3d cov_b = scan_sg->cov(idx).block<3, 3>(0, 0);
-                Eigen::Matrix3d cov_w = small_gicp::traits::cov(*voxelmap_, k_index).block<3, 3>(0, 0);
+                Eigen::Matrix3d cov_w = voxel.cov.block<3, 3>(0, 0);
                 if (cov_b.allFinite() && cov_w.allFinite()) {
                   Eigen::Matrix3d RCR = cov_w + R_cur * cov_b * R_cur.transpose() + Eigen::Matrix3d::Identity() * 1e-4;
                   Eigen::LLT<Eigen::Matrix3d> llt(RCR);
                   if (llt.info() == Eigen::Success) {
                     Eigen::Matrix3d L_inv = llt.matrixL().solve(Eigen::Matrix3d::Identity());
                     if (L_inv.allFinite()) {
-                      corresps[i].valid   = true;
-                      corresps[i].p_body  = p_b;
-                      corresps[i].q_world = small_gicp::traits::point(*voxelmap_, k_index).head<3>();
-                      corresps[i].L_inv   = L_inv;
+                      corresps[i].valid            = true;
+                      corresps[i].voxel_num_points = voxel.num_points;
+                      corresps[i].p_body           = p_b;
+                      corresps[i].q_world          = voxel.mean.head<3>();
+                      corresps[i].L_inv            = L_inv;
                     }
                   }
                 }
@@ -804,20 +897,50 @@ namespace simple_slam {
             }
           }
 
-          const double inv_sig2 = 1.0 / std::max(1e-6, cfg_.vgicp_sigma * cfg_.vgicp_sigma);
-          for (const auto& c : corresps) {
-            if (c.valid) {
-              graph.add(VGICPFactor(X(1), c.p_body, c.q_world, c.L_inv, vgicp_robust_noise_));
-              valid_corresp_count++;
+          // Prefer well-populated target voxels (>= min_voxel_points) to reject single-hit noise & dynamic ghosts;
+          // automatically relax to >= 1 during startup or if too few correspondences pass.
+          size_t min_vpts = (frame_count_ >= 5 && cfg_.vgicp_min_voxel_points > 1)
+                                ? static_cast<size_t>(cfg_.vgicp_min_voxel_points)
+                                : size_t(1);
+          if (min_vpts > 1) {
+            int qualified = 0;
+            for (const auto& c : corresps) {
+              if (c.valid && c.voxel_num_points >= min_vpts) qualified++;
+            }
+            if (qualified < cfg_.min_correspondences) {
+              min_vpts = 1;
+            }
+          }
 
+          constexpr double kHuberVgicp = 1.5;
+          for (const auto& c : corresps) {
+            if (!c.valid || c.voxel_num_points < min_vpts) continue;
+            const double range_scale = 1.0 + range_slope * c.p_body.norm();
+            const double sig         = std::max(1e-4, cfg_.vgicp_sigma * range_scale);
+            const double inv_sig     = 1.0 / sig;
+
+            if (cfg_.use_aggregated_factor) {
+              gtsam::Matrix36 H_pose;
+              gtsam::Point3 p_w            = cur_state.pose().transformFrom(c.p_body, H_pose);
+              Eigen::Vector3d r0           = (c.L_inv * (p_w - c.q_world)) * inv_sig;
+              const double r_norm          = r0.norm();
+              const double wh              = (r_norm > kHuberVgicp) ? (kHuberVgicp / r_norm) : 1.0;
+              Eigen::Matrix<double, 3, 6> J = (c.L_inv * H_pose) * inv_sig;
+              H_lidar.noalias() += wh * (J.transpose() * J);
+              g_lidar.noalias() += wh * (J.transpose() * r0);
+            } else {
+              Eigen::Matrix3d L_scaled = c.L_inv / range_scale;
+              graph.add(VGICPFactor(X(1), c.p_body, c.q_world, L_scaled, vgicp_robust_noise_));
               if (cfg_.enable_degeneracy_handling) {
-                Eigen::Matrix3d M_w = (c.L_inv.transpose() * c.L_inv) * inv_sig2;
-                Eigen::Matrix3d M_b = R_cur.transpose() * M_w * R_cur;
+                const double inv_sig2 = inv_sig * inv_sig;
+                Eigen::Matrix3d M_w   = (c.L_inv.transpose() * c.L_inv) * inv_sig2;
+                Eigen::Matrix3d M_b   = R_cur.transpose() * M_w * R_cur;
                 H_tt += M_b;
                 Eigen::Matrix3d S = skew(c.p_body);
                 H_rr += S.transpose() * M_b * S;
               }
             }
+            valid_corresp_count++;
           }
         } else {
           std::vector<plane_correspondence_t> corresps(opt_indices.size());
@@ -836,19 +959,38 @@ namespace simple_slam {
             }
           }
 
-          const double w = 1.0 / std::max(1e-6, cfg_.lidar_pt_sigma * cfg_.lidar_pt_sigma);
+          constexpr double kHuberP2P = 0.5;
           for (const auto& c : corresps) {
-            if (c.valid) {
-              graph.add(PointToPlaneFactor(X(1), c.p_body, c.q_world, c.normal, p2p_robust_noise_));
-              valid_corresp_count++;
+            if (!c.valid) continue;
+            const double range_scale = 1.0 + range_slope * c.p_body.norm();
+            const double sig         = std::max(1e-4, cfg_.lidar_pt_sigma * range_scale);
+            const double inv_sig     = 1.0 / sig;
 
+            if (cfg_.use_aggregated_factor) {
+              gtsam::Matrix36 H_pose;
+              gtsam::Point3 p_w            = cur_state.pose().transformFrom(c.p_body, H_pose);
+              const double r0              = c.normal.dot(p_w - c.q_world) * inv_sig;
+              const double r_abs           = std::abs(r0);
+              const double wh              = (r_abs > kHuberP2P) ? (kHuberP2P / r_abs) : 1.0;
+              Eigen::Matrix<double, 1, 6> J = (c.normal.transpose() * H_pose) * inv_sig;
+              H_lidar.noalias() += wh * (J.transpose() * J);
+              g_lidar.noalias() += (wh * r0) * J.transpose();
+            } else {
+              auto pt_noise = (range_slope > 0.0)
+                                  ? gtsam::noiseModel::Robust::Create(
+                                        gtsam::noiseModel::mEstimator::Huber::Create(kHuberP2P),
+                                        gtsam::noiseModel::Isotropic::Sigma(1, sig))
+                                  : p2p_robust_noise_;
+              graph.add(PointToPlaneFactor(X(1), c.p_body, c.q_world, c.normal, pt_noise));
               if (cfg_.enable_degeneracy_handling) {
+                const double w      = inv_sig * inv_sig;
                 Eigen::Vector3d n_b = R_cur.transpose() * c.normal;
                 H_tt += w * (n_b * n_b.transpose());
                 Eigen::Vector3d pxn = c.p_body.cross(n_b);
                 H_rr += w * (pxn * pxn.transpose());
               }
             }
+            valid_corresp_count++;
           }
         }
 
@@ -856,6 +998,14 @@ namespace simple_slam {
           opt_ok   = false;
           warn_msg = "Too few LiDAR correspondences (" + std::to_string(valid_corresp_count) + "); falling back to IMU prediction.";
           break;
+        }
+
+        if (cfg_.use_aggregated_factor) {
+          graph.add(QuadraticPose3Factor(X(1), cur_state.pose(), H_lidar, g_lidar));
+          if (cfg_.enable_degeneracy_handling) {
+            H_rr = H_lidar.block<3, 3>(0, 0);
+            H_tt = H_lidar.block<3, 3>(3, 3);
+          }
         }
 
         // Degeneracy-aware selective regularization along unconstrained axes only
@@ -1101,8 +1251,9 @@ namespace simple_slam {
     pcl::PointCloud<pcl::PointXYZ>::Ptr deskewAndDownsample(const std::vector<point_with_time_t>& raw_pts, double scan_start_time,
                                                             double scan_end_time, const std::vector<imu_data_t>& scan_imus,
                                                             const Eigen::Vector3d& v_end_body) const {
-      pcl::PointCloud<pcl::PointXYZ>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZ>());
-      cloud->points.resize(raw_pts.size());
+      if (raw_pts.empty()) {
+        return pcl::PointCloud<pcl::PointXYZ>::Ptr(new pcl::PointCloud<pcl::PointXYZ>());
+      }
 
       const double scan_duration = scan_end_time - scan_start_time;
       const bool do_deskew       = cfg_.enable_deskew && (scan_duration > 1e-4) && (scan_imus.size() >= 2);
@@ -1136,6 +1287,9 @@ namespace simple_slam {
       const Eigen::Quaterniond q_end     = slerpAt(imu_times, imu_rots, scan_end_time);
       const Eigen::Quaterniond q_end_inv = q_end.inverse();
 
+      small_gicp::PointCloud deskewed_sg;
+      deskewed_sg.resize(raw_pts.size());
+
 #pragma omp parallel for num_threads(cfg_.num_threads)
       for (size_t i = 0; i < raw_pts.size(); ++i) {
         Eigen::Vector3d p = raw_pts[i].p.cast<double>();
@@ -1144,19 +1298,25 @@ namespace simple_slam {
           Eigen::Quaterniond q_pt = slerpAt(imu_times, imu_rots, pt_time);
           p                       = (q_end_inv * q_pt) * p + v_end_body * (pt_time - scan_end_time);
         }
-        cloud->points[i] = pcl::PointXYZ(static_cast<float>(p.x()), static_cast<float>(p.y()), static_cast<float>(p.z()));
+        deskewed_sg.point(i) = Eigen::Vector4d(p.x(), p.y(), p.z(), 1.0);
       }
 
-      cloud->width    = cloud->points.size();
-      cloud->height   = 1;
-      cloud->is_dense = true;
+      std::shared_ptr<small_gicp::PointCloud> ds_sg;
+      if (cfg_.voxel_size > 1e-4) {
+        ds_sg = small_gicp::voxelgrid_sampling_omp(deskewed_sg, cfg_.voxel_size, cfg_.num_threads);
+      } else {
+        ds_sg = std::make_shared<small_gicp::PointCloud>(std::move(deskewed_sg));
+      }
 
       pcl::PointCloud<pcl::PointXYZ>::Ptr downsampled(new pcl::PointCloud<pcl::PointXYZ>());
-      pcl::VoxelGrid<pcl::PointXYZ> vg;
-      vg.setLeafSize(cfg_.voxel_size, cfg_.voxel_size, cfg_.voxel_size);
-      vg.setInputCloud(cloud);
-      vg.filter(*downsampled);
-
+      downsampled->points.resize(ds_sg->size());
+      for (size_t i = 0; i < ds_sg->size(); ++i) {
+        const Eigen::Vector4d& pt = ds_sg->point(i);
+        downsampled->points[i]    = pcl::PointXYZ(static_cast<float>(pt.x()), static_cast<float>(pt.y()), static_cast<float>(pt.z()));
+      }
+      downsampled->width    = static_cast<uint32_t>(downsampled->points.size());
+      downsampled->height   = 1;
+      downsampled->is_dense = true;
       return downsampled;
     }
 

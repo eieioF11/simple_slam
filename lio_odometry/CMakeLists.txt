@@ -2,6 +2,9 @@ cmake_minimum_required(VERSION 3.8)
 project(lio_odometry)
 
 add_compile_options(-O3)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64")
+  add_compile_options(-mtune=cortex-a76)
+endif()
 
 # Default to C99
 if(NOT CMAKE_C_STANDARD)
