@@ -1127,4 +1127,424 @@ namespace simple_slam {
     return true;
   }
 
+  // =========================================================================
+  // Saved Map (3D PCD + 2D PGM/YAML) Scanner, Loader & Safe Directory Deleter
+  // =========================================================================
+  struct saved_map_entry_t {
+    std::string name;
+    std::string path;
+    std::string pcd_file;
+    std::string yaml_file;
+    std::string pgm_file;
+    bool has_3d             = false;
+    bool has_2d             = false;
+    uint64_t size_bytes     = 0;
+    uint64_t pcd_bytes      = 0;
+    uint64_t pgm_bytes      = 0;
+    size_t file_count       = 0;
+    double grid_resolution  = 0.0;
+    std::string modified_str;
+    int64_t mtime_epoch     = 0;
+  };
+
+  struct saved_grid_map_t {
+    uint32_t width     = 0;
+    uint32_t height    = 0;
+    float resolution   = 0.05f;
+    float origin_x     = 0.0f;
+    float origin_y     = 0.0f;
+    float origin_z     = 0.0f;
+    std::string file_name;
+    std::vector<int8_t> data;
+  };
+
+  inline std::string toLowerAscii(std::string s) {
+    for (char& c : s) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+  }
+
+  inline bool parseMapYamlSimple(const std::string& yaml_path, std::string& out_image, double& out_resolution, double& out_ox, double& out_oy,
+                                 double& out_oz, int& out_negate, double& out_occ_thresh, double& out_free_thresh) {
+    std::ifstream ifs(yaml_path);
+    if (!ifs) return false;
+
+    out_image.clear();
+    out_resolution  = 0.05;
+    out_ox          = 0.0;
+    out_oy          = 0.0;
+    out_oz          = 0.0;
+    out_negate      = 0;
+    out_occ_thresh  = 0.65;
+    out_free_thresh = 0.25;
+
+    std::string line;
+    while (std::getline(ifs, line)) {
+      size_t hash = line.find('#');
+      if (hash != std::string::npos) line = line.substr(0, hash);
+      size_t colon = line.find(':');
+      if (colon == std::string::npos) continue;
+      std::string key = toLowerAscii(trimCopy(line.substr(0, colon)));
+      std::string val = trimCopy(line.substr(colon + 1));
+      if (val.size() >= 2 && ((val.front() == '"' && val.back() == '"') || (val.front() == '\'' && val.back() == '\''))) {
+        val = val.substr(1, val.size() - 2);
+      }
+
+      if (key == "image") {
+        out_image = val;
+      } else if (key == "resolution") {
+        try {
+          double r = std::stod(val);
+          if (r > 0.0) out_resolution = r;
+        } catch (...) {
+        }
+      } else if (key == "negate") {
+        try {
+          out_negate = std::stoi(val);
+        } catch (...) {
+        }
+      } else if (key == "occupied_thresh") {
+        try {
+          out_occ_thresh = std::stod(val);
+        } catch (...) {
+        }
+      } else if (key == "free_thresh") {
+        try {
+          out_free_thresh = std::stod(val);
+        } catch (...) {
+        }
+      } else if (key == "origin") {
+        size_t lb = val.find('[');
+        size_t rb = val.find(']');
+        if (lb != std::string::npos && rb != std::string::npos && rb > lb) {
+          std::string inner = val.substr(lb + 1, rb - lb - 1);
+          std::replace(inner.begin(), inner.end(), ',', ' ');
+          std::istringstream iss(inner);
+          double x = 0.0, y = 0.0, z = 0.0;
+          if (iss >> x >> y) {
+            out_ox = x;
+            out_oy = y;
+            if (iss >> z) out_oz = z;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  inline bool resolveSavedMapDir(const std::string& base_dir_raw, const std::string& map_name, std::filesystem::path& out_dir,
+                                 std::string& err_msg) {
+    namespace fs = std::filesystem;
+    if (map_name.empty() || map_name == "." || map_name == ".." || map_name.find('/') != std::string::npos ||
+        map_name.find('\\') != std::string::npos || map_name.find("..") != std::string::npos) {
+      err_msg = "Invalid map name: " + map_name;
+      return false;
+    }
+
+    std::error_code ec;
+    fs::path base_canon = fs::weakly_canonical(fs::path(expandHomePath(base_dir_raw.empty() ? "~/map" : base_dir_raw)), ec);
+    if (ec || !fs::exists(base_canon, ec) || !fs::is_directory(base_canon, ec)) {
+      err_msg = "Map directory does not exist: " + base_dir_raw;
+      return false;
+    }
+
+    fs::path target = fs::weakly_canonical(base_canon / map_name, ec);
+    if (ec || !fs::exists(target, ec) || !fs::is_directory(target, ec)) {
+      err_msg = "Saved map not found: " + map_name;
+      return false;
+    }
+
+    if (target.parent_path() != base_canon) {
+      err_msg = "Refused to access path outside map directory: " + map_name;
+      return false;
+    }
+
+    out_dir = target;
+    return true;
+  }
+
+  inline void detectMapFilesInDir(const std::filesystem::path& dir_path, std::string& out_pcd, std::string& out_yaml, std::string& out_pgm) {
+    namespace fs = std::filesystem;
+    out_pcd.clear();
+    out_yaml.clear();
+    out_pgm.clear();
+
+    std::error_code ec;
+    std::vector<std::string> pcds, yamls, pgms;
+    for (const auto& entry : fs::directory_iterator(dir_path, ec)) {
+      std::error_code f_ec;
+      if (!entry.is_regular_file(f_ec)) continue;
+      std::string fname = entry.path().filename().string();
+      std::string ext   = toLowerAscii(entry.path().extension().string());
+      if (ext == ".pcd") {
+        pcds.push_back(fname);
+      } else if (ext == ".yaml" || ext == ".yml") {
+        yamls.push_back(fname);
+      } else if (ext == ".pgm") {
+        pgms.push_back(fname);
+      }
+    }
+    std::sort(pcds.begin(), pcds.end());
+    std::sort(yamls.begin(), yamls.end());
+    std::sort(pgms.begin(), pgms.end());
+
+    if (!pcds.empty()) {
+      out_pcd = (std::find(pcds.begin(), pcds.end(), "map.pcd") != pcds.end()) ? "map.pcd" : pcds.front();
+    }
+    if (!yamls.empty()) {
+      out_yaml = (std::find(yamls.begin(), yamls.end(), "map.yaml") != yamls.end()) ? "map.yaml" : yamls.front();
+      std::string img_name;
+      double res = 0.05, ox = 0, oy = 0, oz = 0, occ = 0.65, free_t = 0.25;
+      int neg = 0;
+      if (parseMapYamlSimple((dir_path / out_yaml).string(), img_name, res, ox, oy, oz, neg, occ, free_t) && !img_name.empty()) {
+        fs::path img_p = fs::weakly_canonical(dir_path / img_name, ec);
+        if (!ec && img_p.parent_path() == dir_path && fs::exists(img_p, ec) && fs::is_regular_file(img_p, ec)) {
+          out_pgm = img_p.filename().string();
+        }
+      }
+    }
+    if (out_pgm.empty() && !pgms.empty()) {
+      out_pgm = (std::find(pgms.begin(), pgms.end(), "map.pgm") != pgms.end()) ? "map.pgm" : pgms.front();
+    }
+  }
+
+  inline std::vector<saved_map_entry_t> scanSavedMaps(const std::string& dir_raw) {
+    namespace fs = std::filesystem;
+    std::vector<saved_map_entry_t> out;
+
+    fs::path base(expandHomePath(dir_raw.empty() ? "~/map" : dir_raw));
+    std::error_code ec;
+    if (!fs::exists(base, ec) || !fs::is_directory(base, ec)) {
+      return out;
+    }
+
+    for (const auto& entry : fs::directory_iterator(base, ec)) {
+      std::error_code item_ec;
+      if (!entry.is_directory(item_ec)) continue;
+
+      saved_map_entry_t info;
+      info.name = entry.path().filename().string();
+      if (info.name.empty() || info.name[0] == '.') continue;
+      fs::path canon = fs::weakly_canonical(entry.path(), item_ec);
+      info.path      = item_ec ? entry.path().string() : canon.string();
+
+      auto lwt = fs::last_write_time(entry.path(), item_ec);
+      if (!item_ec) {
+        info.modified_str = formatFileTime(lwt, info.mtime_epoch);
+      }
+
+      detectMapFilesInDir(canon, info.pcd_file, info.yaml_file, info.pgm_file);
+      info.has_3d = !info.pcd_file.empty();
+      info.has_2d = !info.pgm_file.empty();
+
+      if (info.has_3d) {
+        auto sz = fs::file_size(canon / info.pcd_file, item_ec);
+        if (!item_ec) info.pcd_bytes = sz;
+      }
+      if (info.has_2d) {
+        auto sz = fs::file_size(canon / info.pgm_file, item_ec);
+        if (!item_ec) info.pgm_bytes = sz;
+      }
+      if (!info.yaml_file.empty()) {
+        std::string img;
+        double res = 0.0, ox = 0, oy = 0, oz = 0, occ = 0.65, free_t = 0.25;
+        int neg = 0;
+        if (parseMapYamlSimple((canon / info.yaml_file).string(), img, res, ox, oy, oz, neg, occ, free_t)) {
+          info.grid_resolution = res;
+        }
+      }
+
+      for (const auto& sub : fs::recursive_directory_iterator(entry.path(), fs::directory_options::skip_permission_denied, item_ec)) {
+        std::error_code f_ec;
+        if (!sub.is_regular_file(f_ec)) continue;
+        info.file_count++;
+        uint64_t sz = sub.file_size(f_ec);
+        if (!f_ec) info.size_bytes += sz;
+      }
+
+      out.push_back(std::move(info));
+    }
+
+    std::sort(out.begin(), out.end(), [](const saved_map_entry_t& a, const saved_map_entry_t& b) {
+      if (a.mtime_epoch != b.mtime_epoch) return a.mtime_epoch > b.mtime_epoch;
+      return a.name > b.name;
+    });
+    return out;
+  }
+
+  inline bool loadSaved2DMap(const std::filesystem::path& dir_path, saved_grid_map_t& out_grid, std::string& err_msg) {
+    namespace fs = std::filesystem;
+    std::string pcd_file, yaml_file, pgm_file;
+    detectMapFilesInDir(dir_path, pcd_file, yaml_file, pgm_file);
+
+    if (pgm_file.empty()) {
+      err_msg = "No 2D PGM map found in directory.";
+      return false;
+    }
+
+    std::string img_unused;
+    double resolution = 0.05;
+    double ox = 0.0, oy = 0.0, oz = 0.0;
+    int negate       = 0;
+    double occ_th    = 0.65;
+    double free_th   = 0.25;
+    if (!yaml_file.empty()) {
+      parseMapYamlSimple((dir_path / yaml_file).string(), img_unused, resolution, ox, oy, oz, negate, occ_th, free_th);
+    }
+
+    std::ifstream ifs(dir_path / pgm_file, std::ios::binary);
+    if (!ifs) {
+      err_msg = "Failed to open PGM file: " + pgm_file;
+      return false;
+    }
+
+    auto readNextToken = [&](std::string& tok) -> bool {
+      tok.clear();
+      char c = 0;
+      while (ifs.get(c)) {
+        if (c == '#') {
+          std::string skip;
+          std::getline(ifs, skip);
+          continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        tok.push_back(c);
+        while (ifs.peek() != std::char_traits<char>::eof()) {
+          char nc = static_cast<char>(ifs.peek());
+          if (nc == ' ' || nc == '\t' || nc == '\r' || nc == '\n' || nc == '#') break;
+          ifs.get(c);
+          tok.push_back(c);
+        }
+        return true;
+      }
+      return false;
+    };
+
+    std::string magic, w_str, h_str, maxval_str;
+    if (!readNextToken(magic) || (magic != "P5" && magic != "P2") || !readNextToken(w_str) || !readNextToken(h_str) ||
+        !readNextToken(maxval_str)) {
+      err_msg = "Unsupported or malformed PGM header: " + pgm_file;
+      return false;
+    }
+
+    int width  = 0;
+    int height = 0;
+    int maxval = 255;
+    try {
+      width  = std::stoi(w_str);
+      height = std::stoi(h_str);
+      maxval = std::stoi(maxval_str);
+    } catch (...) {
+      err_msg = "Invalid PGM dimensions in: " + pgm_file;
+      return false;
+    }
+
+    if (width <= 0 || height <= 0 || width > 16384 || height > 16384 || maxval <= 0 || maxval > 65535) {
+      err_msg = "Out-of-range PGM dimensions in: " + pgm_file;
+      return false;
+    }
+
+    const size_t npix = static_cast<size_t>(width) * static_cast<size_t>(height);
+    std::vector<uint16_t> pixels(npix, 205);
+
+    if (magic == "P5") {
+      // Consume single whitespace delimiter after maxval
+      char ws = 0;
+      ifs.get(ws);
+      if (maxval < 256) {
+        std::vector<uint8_t> raw(npix);
+        ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(npix));
+        if (static_cast<size_t>(ifs.gcount()) < npix) {
+          err_msg = "Truncated P5 PGM data: " + pgm_file;
+          return false;
+        }
+        for (size_t i = 0; i < npix; ++i) pixels[i] = raw[i];
+      } else {
+        std::vector<uint8_t> raw(npix * 2);
+        ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(npix * 2));
+        if (static_cast<size_t>(ifs.gcount()) < npix * 2) {
+          err_msg = "Truncated 16-bit P5 PGM data: " + pgm_file;
+          return false;
+        }
+        for (size_t i = 0; i < npix; ++i) {
+          pixels[i] = static_cast<uint16_t>((static_cast<uint16_t>(raw[i * 2]) << 8) | raw[i * 2 + 1]);
+        }
+      }
+    } else {
+      std::string vtok;
+      for (size_t i = 0; i < npix; ++i) {
+        if (!readNextToken(vtok)) {
+          err_msg = "Truncated P2 PGM data: " + pgm_file;
+          return false;
+        }
+        pixels[i] = static_cast<uint16_t>(std::clamp(std::stoi(vtok), 0, maxval));
+      }
+    }
+
+    out_grid.width      = static_cast<uint32_t>(width);
+    out_grid.height     = static_cast<uint32_t>(height);
+    out_grid.resolution = static_cast<float>(resolution);
+    out_grid.origin_x   = static_cast<float>(ox);
+    out_grid.origin_y   = static_cast<float>(oy);
+    out_grid.origin_z   = static_cast<float>(oz);
+    out_grid.file_name  = pgm_file;
+    out_grid.data.resize(npix);
+
+    const double inv_max = 1.0 / static_cast<double>(maxval);
+    for (int y = 0; y < height; ++y) {
+      // PGM is top-down; ROS OccupancyGrid is bottom-up
+      const int dst_y = height - 1 - y;
+      for (int x = 0; x < width; ++x) {
+        double p   = static_cast<double>(pixels[static_cast<size_t>(y) * width + x]) * inv_max;
+        double occ = negate ? p : (1.0 - p);
+        int8_t cell = -1;
+        if (occ > occ_th) {
+          cell = 100;
+        } else if (occ < free_th) {
+          cell = 0;
+        } else {
+          // Preserve unknown (~205 -> occ ≈ 0.196..0.20 when free_th=0.25? Note map_builder writes 205 -> occ=0.196!)
+          // Wait: map_builder_core.hpp writes 205 for unknown (-1), 254 for free (0), 0 for occupied (100)!
+          // With maxval=255, 205 -> occ = (255-205)/255 = 0.196, which is < 0.25 unless handled explicitly!
+          cell = -1;
+        }
+        // Special-case exact standard ROS/simple_slam unknown gray value (205 / 255)
+        if (!negate && maxval == 255 && pixels[static_cast<size_t>(y) * width + x] == 205) {
+          cell = -1;
+        } else if (occ >= free_th && occ <= occ_th) {
+          cell = -1;
+        }
+        out_grid.data[static_cast<size_t>(dst_y) * width + x] = cell;
+      }
+    }
+    return true;
+  }
+
+  inline bool deleteSavedMapDirectory(const std::string& base_dir_raw, const std::string& map_name, uint64_t& freed_bytes, std::string& err_msg) {
+    namespace fs = std::filesystem;
+    freed_bytes  = 0;
+
+    fs::path target;
+    if (!resolveSavedMapDir(base_dir_raw, map_name, target, err_msg)) {
+      return false;
+    }
+
+    std::error_code ec;
+    for (const auto& sub : fs::recursive_directory_iterator(target, fs::directory_options::skip_permission_denied, ec)) {
+      std::error_code f_ec;
+      if (sub.is_regular_file(f_ec)) {
+        uint64_t sz = sub.file_size(f_ec);
+        if (!f_ec) freed_bytes += sz;
+      }
+    }
+
+    fs::remove_all(target, ec);
+    if (ec) {
+      err_msg = "Failed to delete map '" + map_name + "': " + ec.message();
+      return false;
+    }
+    return true;
+  }
+
 } // namespace simple_slam

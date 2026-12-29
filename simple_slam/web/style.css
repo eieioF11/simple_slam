@@ -1775,6 +1775,7 @@ html, body {
   align-items: center;
   gap: 10px;
   padding: 10px 12px;
+  flex-shrink: 0;
   background: var(--bg-panel);
   border: 1px solid var(--border);
   border-radius: 7px;
@@ -2123,6 +2124,243 @@ html, body {
   .param-control {
     flex: 1 1 100%;
     justify-content: flex-start;
+  }
+}
+
+/* ================= Saved Maps Management (3D + 2D Preview) ================= */
+.mapmgr-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  background: var(--bg-main);
+  overflow: hidden;
+}
+
+.mapmgr-sidebar {
+  width: 320px;
+  min-width: 210px;
+  max-width: 60%;
+  flex-shrink: 0;
+  overflow-y: auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bg-main);
+  border-right: 1px solid var(--border);
+}
+
+.mapmgr-splitter {
+  width: 5px;
+  flex-shrink: 0;
+  cursor: col-resize;
+  background: transparent;
+  transition: background 0.15s;
+}
+
+.mapmgr-splitter:hover,
+.mapmgr-splitter.dragging {
+  background: var(--accent);
+}
+
+.map-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px;
+  flex-shrink: 0;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.map-card:hover {
+  border-color: #3d4c66;
+  background: #1a202c;
+}
+
+.map-card.selected {
+  border-color: rgba(59, 130, 246, 0.55);
+  background: rgba(59, 130, 246, 0.08);
+}
+
+.map-card.viewing {
+  border-color: #19d8cc;
+  box-shadow: inset 3px 0 0 #19d8cc;
+  background: rgba(25, 216, 204, 0.08);
+}
+
+.map-card input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.map-badge-3d {
+  background: rgba(25, 216, 204, 0.16);
+  border-color: rgba(25, 216, 204, 0.45);
+  color: #5eead4;
+}
+
+.map-badge-2d {
+  background: rgba(34, 197, 94, 0.16);
+  border-color: rgba(34, 197, 94, 0.45);
+  color: #4ade80;
+}
+
+.mapmgr-viewer {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-main);
+}
+
+.mapmgr-viewer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.mapmgr-viewer-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mapmgr-viewer-name {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-main);
+  word-break: break-all;
+}
+
+.mapmgr-viewer-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.mapmgr-viewer-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.mapmgr-mode-group {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.mapmgr-pt-ctrl {
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.mapmgr-pt-ctrl input[type="range"] {
+  width: 64px;
+  accent-color: var(--accent);
+}
+
+.mapmgr-preview-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  background: var(--border);
+}
+
+.mapmgr-preview-grid[data-mode="3d"] {
+  grid-template-columns: 1fr;
+}
+
+.mapmgr-preview-grid[data-mode="3d"] #mapview-box-2d {
+  display: none;
+}
+
+.mapmgr-preview-grid[data-mode="2d"] {
+  grid-template-columns: 1fr;
+}
+
+.mapmgr-preview-grid[data-mode="2d"] #mapview-box-3d {
+  display: none;
+}
+
+.mapmgr-canvas-box {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 180px;
+  overflow: hidden;
+  background: #0f1218;
+}
+
+.mapmgr-canvas-box canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  cursor: grab;
+}
+
+.mapmgr-canvas-box canvas:active {
+  cursor: grabbing;
+}
+
+.mapmgr-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 16px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+  background: rgba(15, 18, 24, 0.72);
+  pointer-events: none;
+}
+
+.mapmgr-placeholder.hidden {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .mapmgr-workspace {
+    flex-direction: column;
+  }
+
+  .mapmgr-sidebar {
+    width: 100% !important;
+    max-width: none;
+    max-height: 34dvh;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .mapmgr-splitter {
+    display: none;
+  }
+
+  .mapmgr-preview-grid[data-mode="split"] {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr 1fr;
   }
 }
 

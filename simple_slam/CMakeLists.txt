@@ -64,6 +64,7 @@ target_include_directories(web_viewer_component PRIVATE
   include
   ${Boost_INCLUDE_DIRS}
   ${EIGEN3_INCLUDE_DIR}
+  ${PCL_INCLUDE_DIRS}
 )
 
 rclcpp_components_register_node(web_viewer_component
@@ -72,7 +73,9 @@ rclcpp_components_register_node(web_viewer_component
 )
 target_link_libraries(web_viewer_component
   pthread
+  ${PCL_LIBRARIES}
 )
+target_compile_definitions(web_viewer_component PRIVATE ${PCL_DEFINITIONS})
 
 # install config
 install(

@@ -32,6 +32,10 @@
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 
+#include <pcl/io/pcd_io.h>
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+
 #include "extension_node/extension_node.hpp"
 #include "simple_slam/viewer/web_viewer_server.hpp"
 #include "simple_slam/viewer/web_viewer_system.hpp"
@@ -72,6 +76,8 @@ namespace simple_slam {
 
       default_rosbag_dir_ = param<std::string>("web_viewer.default_rosbag_dir", "~/rosbag");
       active_rosbag_dir_  = default_rosbag_dir_;
+      default_map_dir_    = param<std::string>("web_viewer.default_map_dir", "~/map");
+      active_map_dir_     = default_map_dir_;
       shutdown_command_   = param<std::string>("web_viewer.shutdown_command", "");
 
       map_frame_id_  = param<std::string>("web_viewer.map_frame_id", "map");
@@ -111,8 +117,9 @@ namespace simple_slam {
         server_->pushLog({lvl, "rosbag_record", line});
       });
 
-      // SLAM Launch / Rosbag / Shutdown 制御アクション登録
+      // SLAM Launch / Rosbag / Maps / Shutdown 制御アクション・HTTPエンドポイント登録
       registerSystemActions();
+      registerMapHttpEndpoints();
 
       global_map_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
           "map_builder/global_map", rclcpp::QoS(1).transient_local(), std::bind(&WebViewer::globalMapCallback, this, std::placeholders::_1));
@@ -198,6 +205,9 @@ namespace simple_slam {
             auto res = future.get();
             if (res->success) {
               RCLCPP_INFO(this->get_logger(), "Service '%s' succeeded: %s", service_name.c_str(), res->message.c_str());
+              if (service_name == "save_map" && !shutting_down_) {
+                publishMapList();
+              }
             } else {
               RCLCPP_ERROR(this->get_logger(), "Service '%s' failed: %s", service_name.c_str(), res->message.c_str());
             }
@@ -231,6 +241,8 @@ namespace simple_slam {
     std::string default_config_dir_;
     std::string default_rosbag_dir_;
     std::string active_rosbag_dir_;
+    std::string default_map_dir_;
+    std::string active_map_dir_;
     std::atomic<size_t> active_rosbag_topic_count_{0};
     std::string shutdown_command_;
 
@@ -684,6 +696,89 @@ namespace simple_slam {
                                 }).detach();
                               });
 
+      // 5.7 保存済みマップ一覧取得
+      server_->registerAction({"map_list", "List Saved Maps", "default", "system"},
+                              [this](const std::string& raw_json, WebViewerServer::ActionResponder respond) {
+                                std::string dir = extractJsonStringField(raw_json, "dir");
+                                if (!dir.empty()) {
+                                  std::lock_guard<std::mutex> lock(sys_mtx_);
+                                  active_map_dir_ = dir;
+                                }
+                                publishMapList(dir);
+                                respond(true, "Saved map list updated.");
+                              });
+
+      // 5.8 保存済みマップ削除（確認フラグ必須・複数削除対応）
+      server_->registerAction({"map_delete", "Delete Saved Maps", "danger", "system"},
+                              [this](const std::string& raw_json, WebViewerServer::ActionResponder respond) {
+                                if (!extractJsonBoolField(raw_json, "confirm", false)) {
+                                  respond(false, "Deletion requires confirmation.");
+                                  return;
+                                }
+                                std::string dir = extractJsonStringField(raw_json, "dir");
+                                auto names      = extractJsonStringArrayField(raw_json, "names");
+                                if (names.empty()) {
+                                  std::string single = extractJsonStringField(raw_json, "name");
+                                  if (!single.empty()) names.push_back(single);
+                                }
+                                if (names.empty()) {
+                                  respond(false, "No saved map selected for deletion.");
+                                  return;
+                                }
+
+                                std::thread([this, dir, names = std::move(names), respond]() {
+                                  std::string target_dir = dir;
+                                  if (target_dir.empty()) {
+                                    std::lock_guard<std::mutex> lock(sys_mtx_);
+                                    target_dir = active_map_dir_.empty() ? default_map_dir_ : active_map_dir_;
+                                  }
+
+                                  size_t deleted_cnt   = 0;
+                                  uint64_t total_freed = 0;
+                                  std::vector<std::string> errors;
+
+                                  for (const auto& name : names) {
+                                    uint64_t freed = 0;
+                                    std::string err;
+                                    if (deleteSavedMapDirectory(target_dir, name, freed, err)) {
+                                      deleted_cnt++;
+                                      total_freed += freed;
+                                      RCLCPP_INFO(this->get_logger(), "Deleted saved map: %s (freed %llu bytes)", name.c_str(),
+                                                  static_cast<unsigned long long>(freed));
+                                    } else {
+                                      RCLCPP_WARN(this->get_logger(), "Failed to delete saved map '%s': %s", name.c_str(), err.c_str());
+                                      errors.push_back(err);
+                                    }
+                                  }
+
+                                  if (!shutting_down_) {
+                                    {
+                                      std::lock_guard<std::mutex> lock(sys_mtx_);
+                                      last_metrics_time_ = {};
+                                    }
+                                    publishSystemState();
+                                    publishMapList(target_dir);
+                                  }
+
+                                  std::ostringstream msg;
+                                  double freed_mb = static_cast<double>(total_freed) / (1024.0 * 1024.0);
+                                  msg << std::fixed << std::setprecision(1);
+                                  if (deleted_cnt > 0) {
+                                    msg << "Deleted " << deleted_cnt << " map(s)";
+                                    if (freed_mb >= 1024.0) {
+                                      msg << " (freed " << (freed_mb / 1024.0) << " GB)";
+                                    } else {
+                                      msg << " (freed " << freed_mb << " MB)";
+                                    }
+                                  }
+                                  if (!errors.empty()) {
+                                    if (deleted_cnt > 0) msg << ". Errors: ";
+                                    msg << errors.front();
+                                  }
+                                  respond(deleted_cnt > 0 && errors.empty(), msg.str());
+                                }).detach();
+                              });
+
       // 6. ROS トピック一覧更新
       server_->registerAction({"refresh_topics", "Refresh Topics", "default", "system"},
                               [this](const std::string& /*raw_json*/, WebViewerServer::ActionResponder respond) {
@@ -814,6 +909,105 @@ namespace simple_slam {
                               });
     }
 
+    void registerMapHttpEndpoints() {
+      // GET /api/maps/cloud?dir=~/map&name=20261229_211032 -> binary point cloud frame (same layout as WebBinaryType::GLOBAL_MAP)
+      server_->registerHttpGetHandler("/api/maps/cloud", [this](const std::string& query) -> web_http_response_t {
+        web_http_response_t resp;
+        std::string dir  = extractUrlQueryParam(query, "dir");
+        std::string name = extractUrlQueryParam(query, "name");
+        if (dir.empty()) {
+          std::lock_guard<std::mutex> lock(sys_mtx_);
+          dir = active_map_dir_.empty() ? default_map_dir_ : active_map_dir_;
+        }
+
+        std::filesystem::path map_dir;
+        std::string err;
+        if (!resolveSavedMapDir(dir, name, map_dir, err)) {
+          resp.status       = 404;
+          resp.content_type = "text/plain; charset=utf-8";
+          resp.body         = err;
+          return resp;
+        }
+
+        std::string pcd_file, yaml_file, pgm_file;
+        detectMapFilesInDir(map_dir, pcd_file, yaml_file, pgm_file);
+        if (pcd_file.empty()) {
+          resp.status       = 404;
+          resp.content_type = "text/plain; charset=utf-8";
+          resp.body         = "No 3D PCD map found in " + name;
+          return resp;
+        }
+
+        pcl::PointCloud<pcl::PointXYZ>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZ>);
+        if (pcl::io::loadPCDFile<pcl::PointXYZ>((map_dir / pcd_file).string(), *cloud) != 0) {
+          resp.status       = 500;
+          resp.content_type = "text/plain; charset=utf-8";
+          resp.body         = "Failed to load PCD file: " + pcd_file;
+          return resp;
+        }
+
+        const size_t total  = cloud->points.size();
+        const size_t stride = (max_global_points_ > 0 && total > max_global_points_) ? ((total + max_global_points_ - 1) / max_global_points_) : 1;
+        std::vector<float> xyz;
+        xyz.reserve(((total + stride - 1) / stride) * 3);
+        for (size_t i = 0; i < total; i += stride) {
+          const auto& pt = cloud->points[i];
+          if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) continue;
+          xyz.push_back(pt.x);
+          xyz.push_back(pt.y);
+          xyz.push_back(pt.z);
+        }
+
+        uint32_t sent_pts = static_cast<uint32_t>(xyz.size() / 3);
+        auto frame        = packPointCloudFrame(WebBinaryType::GLOBAL_MAP, xyz.data(), sent_pts);
+        resp.status       = 200;
+        resp.content_type = "application/octet-stream";
+        resp.headers.emplace_back("X-Map-Total-Points", std::to_string(total));
+        resp.headers.emplace_back("X-Map-Sent-Points", std::to_string(sent_pts));
+        resp.headers.emplace_back("X-Map-File", pcd_file);
+        resp.body.assign(reinterpret_cast<const char*>(frame.data()), frame.size());
+        return resp;
+      });
+
+      // GET /api/maps/grid?dir=~/map&name=20261229_211032 -> binary occupancy grid frame (same layout as WebBinaryType::GRID_MAP)
+      server_->registerHttpGetHandler("/api/maps/grid", [this](const std::string& query) -> web_http_response_t {
+        web_http_response_t resp;
+        std::string dir  = extractUrlQueryParam(query, "dir");
+        std::string name = extractUrlQueryParam(query, "name");
+        if (dir.empty()) {
+          std::lock_guard<std::mutex> lock(sys_mtx_);
+          dir = active_map_dir_.empty() ? default_map_dir_ : active_map_dir_;
+        }
+
+        std::filesystem::path map_dir;
+        std::string err;
+        if (!resolveSavedMapDir(dir, name, map_dir, err)) {
+          resp.status       = 404;
+          resp.content_type = "text/plain; charset=utf-8";
+          resp.body         = err;
+          return resp;
+        }
+
+        saved_grid_map_t grid;
+        if (!loadSaved2DMap(map_dir, grid, err)) {
+          resp.status       = 404;
+          resp.content_type = "text/plain; charset=utf-8";
+          resp.body         = err;
+          return resp;
+        }
+
+        auto frame        = packGridMapFrame(grid.width, grid.height, grid.resolution, grid.origin_x, grid.origin_y, grid.origin_z,
+                                             grid.data.data(), grid.data.size());
+        resp.status       = 200;
+        resp.content_type = "application/octet-stream";
+        resp.headers.emplace_back("X-Map-Width", std::to_string(grid.width));
+        resp.headers.emplace_back("X-Map-Height", std::to_string(grid.height));
+        resp.headers.emplace_back("X-Map-File", grid.file_name);
+        resp.body.assign(reinterpret_cast<const char*>(frame.data()), frame.size());
+        return resp;
+      });
+    }
+
     void publishSystemState() {
       auto search_dirs  = getLaunchSearchDirs();
       auto launch_files = scanLaunchFiles(search_dirs);
@@ -873,7 +1067,8 @@ namespace simple_slam {
          << "\",\"uptime_sec\":" << slam_st.elapsed_sec << "},\"rosbag\":{\"recording\":" << (bag_st.running ? "true" : "false")
          << ",\"default_dir\":\"" << escapeJsonString(default_rosbag_dir_) << "\",\"dir\":\"" << escapeJsonString(bag_dir)
          << "\",\"output_path\":\"" << escapeJsonString(bag_st.label) << "\",\"duration_sec\":" << bag_st.elapsed_sec
-         << ",\"topic_count\":" << active_rosbag_topic_count_.load() << "},\"metrics\":{";
+         << ",\"topic_count\":" << active_rosbag_topic_count_.load() << "},\"maps\":{\"default_dir\":\""
+         << escapeJsonString(default_map_dir_) << "\"},\"metrics\":{";
       ss << std::fixed << std::setprecision(1);
       ss << "\"cpu\":" << metrics.cpu_percent << ",\"cores\":[";
       for (size_t i = 0; i < metrics.cpu_cores.size(); ++i) {
@@ -945,6 +1140,51 @@ namespace simple_slam {
         ss << "{\"name\":\"" << escapeJsonString(b.name) << "\",\"storage\":\"" << escapeJsonString(b.storage_type) << "\",\"modified\":\""
            << escapeJsonString(b.modified_str) << "\",\"size_bytes\":" << b.size_bytes << ",\"file_count\":" << b.file_count
            << ",\"has_metadata\":" << (b.has_metadata ? "true" : "false") << ",\"is_recording\":" << (b.is_recording ? "true" : "false") << "}";
+      }
+      ss << "]}";
+
+      server_->broadcastJson(ss.str());
+    }
+
+    void publishMapList(const std::string& dir_override = "") {
+      std::string target_dir = dir_override;
+      if (target_dir.empty()) {
+        std::lock_guard<std::mutex> lock(sys_mtx_);
+        target_dir = active_map_dir_.empty() ? default_map_dir_ : active_map_dir_;
+      }
+
+      auto maps            = scanSavedMaps(target_dir);
+      std::string expanded = expandHomePath(target_dir);
+      std::error_code ec;
+      bool dir_exists = std::filesystem::exists(expanded, ec) && std::filesystem::is_directory(expanded, ec);
+
+      uint64_t total_bytes = 0;
+      for (const auto& m : maps) total_bytes += m.size_bytes;
+
+      std::filesystem::path sp_target(expanded);
+      while (!sp_target.empty() && !std::filesystem::exists(sp_target, ec)) {
+        auto parent = sp_target.parent_path();
+        if (parent == sp_target) break;
+        sp_target = parent;
+      }
+      if (sp_target.empty() || !std::filesystem::exists(sp_target, ec)) sp_target = "/";
+      auto si              = std::filesystem::space(sp_target, ec);
+      double disk_free_gb  = (!ec && si.capacity > 0) ? (static_cast<double>(si.available) / (1024.0 * 1024.0 * 1024.0)) : 0.0;
+      double disk_total_gb = (!ec && si.capacity > 0) ? (static_cast<double>(si.capacity) / (1024.0 * 1024.0 * 1024.0)) : 0.0;
+
+      std::ostringstream ss;
+      ss << "{\"type\":\"map_list\",\"dir\":\"" << escapeJsonString(target_dir) << "\",\"resolved_dir\":\"" << escapeJsonString(expanded)
+         << "\",\"exists\":" << (dir_exists ? "true" : "false") << ",\"total_bytes\":" << total_bytes;
+      ss << std::fixed << std::setprecision(1) << ",\"disk_free_gb\":" << disk_free_gb << ",\"disk_total_gb\":" << disk_total_gb << ",\"maps\":[";
+      for (size_t i = 0; i < maps.size(); ++i) {
+        if (i > 0) ss << ",";
+        const auto& m = maps[i];
+        ss << "{\"name\":\"" << escapeJsonString(m.name) << "\",\"has_3d\":" << (m.has_3d ? "true" : "false")
+           << ",\"has_2d\":" << (m.has_2d ? "true" : "false") << ",\"pcd_file\":\"" << escapeJsonString(m.pcd_file)
+           << "\",\"pgm_file\":\"" << escapeJsonString(m.pgm_file) << "\",\"yaml_file\":\"" << escapeJsonString(m.yaml_file)
+           << "\",\"modified\":\"" << escapeJsonString(m.modified_str) << "\",\"size_bytes\":" << m.size_bytes
+           << ",\"pcd_bytes\":" << m.pcd_bytes << ",\"pgm_bytes\":" << m.pgm_bytes << ",\"file_count\":" << m.file_count
+           << std::setprecision(3) << ",\"grid_resolution\":" << m.grid_resolution << std::setprecision(1) << "}";
       }
       ss << "]}";
 

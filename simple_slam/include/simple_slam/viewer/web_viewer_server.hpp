@@ -212,10 +212,61 @@ namespace simple_slam {
     return buf;
   }
 
+  struct web_http_response_t {
+    unsigned int status = 200;
+    std::string content_type = "application/octet-stream";
+    std::string body;
+    std::vector<std::pair<std::string, std::string>> headers;
+  };
+
+  inline std::string urlDecode(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+      if (input[i] == '%' && i + 2 < input.size()) {
+        auto hexVal = [](char c) -> int {
+          if (c >= '0' && c <= '9') return c - '0';
+          if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+          if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+          return -1;
+        };
+        int hi = hexVal(input[i + 1]);
+        int lo = hexVal(input[i + 2]);
+        if (hi >= 0 && lo >= 0) {
+          out.push_back(static_cast<char>((hi << 4) | lo));
+          i += 2;
+          continue;
+        }
+      } else if (input[i] == '+') {
+        out.push_back(' ');
+        continue;
+      }
+      out.push_back(input[i]);
+    }
+    return out;
+  }
+
+  inline std::string extractUrlQueryParam(const std::string& query, const std::string& key) {
+    size_t pos = 0;
+    while (pos < query.size()) {
+      size_t amp  = query.find('&', pos);
+      std::string pair = (amp == std::string::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+      size_t eq   = pair.find('=');
+      std::string k = (eq == std::string::npos) ? pair : pair.substr(0, eq);
+      if (urlDecode(k) == key) {
+        return (eq == std::string::npos) ? "" : urlDecode(pair.substr(eq + 1));
+      }
+      if (amp == std::string::npos) break;
+      pos = amp + 1;
+    }
+    return "";
+  }
+
   class WebViewerServer {
   public:
     using ActionResponder = std::function<void(bool success, const std::string& message)>;
     using ActionHandler   = std::function<void(const std::string& raw_json, ActionResponder respond)>;
+    using HttpGetHandler  = std::function<web_http_response_t(const std::string& query)>;
     using LogCallback     = std::function<void(const std::string& msg)>;
 
     explicit WebViewerServer(const web_server_config_t& config = web_server_config_t()) : cfg_(config) {}
@@ -224,6 +275,11 @@ namespace simple_slam {
 
     void setInfoLogger(LogCallback cb) { info_logger_ = std::move(cb); }
     void setWarnLogger(LogCallback cb) { warn_logger_ = std::move(cb); }
+
+    void registerHttpGetHandler(const std::string& path, HttpGetHandler handler) {
+      std::lock_guard<std::mutex> lock(state_mtx_);
+      http_get_handlers_[path] = std::move(handler);
+    }
 
     void registerAction(const web_action_def_t& def, ActionHandler handler) {
       std::lock_guard<std::mutex> lock(state_mtx_);
@@ -511,8 +567,10 @@ namespace simple_slam {
         res->set(http::field::cache_control, "no-cache");
 
         std::string target = std::string(req_.target());
-        auto qpos          = target.find('?');
+        std::string query;
+        auto qpos = target.find('?');
         if (qpos != std::string::npos) {
+          query  = target.substr(qpos + 1);
           target = target.substr(0, qpos);
         }
 
@@ -531,6 +589,28 @@ namespace simple_slam {
           res->set(http::field::access_control_allow_origin, "*");
           res->body() = "{\"status\":\"ok\",\"app\":\"" + escapeJsonString(server_.cfg_.app_name) + "\",\"port\":" +
                         std::to_string(server_.cfg_.port) + ",\"clients\":" + std::to_string(server_.clientCount()) + "}";
+          res->prepare_payload();
+          writeResponse(res);
+          return;
+        }
+
+        HttpGetHandler custom_handler = server_.findHttpGetHandler(target);
+        if (custom_handler) {
+          try {
+            web_http_response_t hr = custom_handler(query);
+            res->result(static_cast<http::status>(hr.status));
+            res->set(http::field::content_type, hr.content_type);
+            for (const auto& h : hr.headers) {
+              res->set(h.first, h.second);
+            }
+            if (req_.method() == http::verb::get) {
+              res->body() = std::move(hr.body);
+            }
+          } catch (const std::exception& e) {
+            res->result(http::status::internal_server_error);
+            res->set(http::field::content_type, "text/plain");
+            res->body() = std::string("Handler error: ") + e.what();
+          }
           res->prepare_payload();
           writeResponse(res);
           return;
@@ -600,9 +680,16 @@ namespace simple_slam {
     std::deque<web_log_entry_t> log_buffer_;
     std::vector<web_action_def_t> action_defs_;
     std::unordered_map<std::string, ActionHandler> action_handlers_;
+    std::unordered_map<std::string, HttpGetHandler> http_get_handlers_;
 
     LogCallback info_logger_;
     LogCallback warn_logger_;
+
+    HttpGetHandler findHttpGetHandler(const std::string& path) const {
+      std::lock_guard<std::mutex> lock(state_mtx_);
+      auto it = http_get_handlers_.find(path);
+      return (it != http_get_handlers_.end()) ? it->second : HttpGetHandler{};
+    }
 
     void doAccept() {
       acceptor_->async_accept(net::make_strand(*ioc_), [this](beast::error_code ec, tcp::socket socket) {

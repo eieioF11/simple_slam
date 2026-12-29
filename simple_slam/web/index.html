@@ -215,6 +215,25 @@
       </div>
     </div>
 
+    <!-- Delete Saved Maps Confirmation Modal -->
+    <div class="modal-backdrop hidden" id="modal-delete-maps" role="dialog" aria-modal="true" aria-labelledby="delete-maps-modal-title">
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <span id="delete-maps-modal-title">保存済みマップ削除の確認</span>
+          <button class="icon-btn" id="btn-delmap-close">&times;</button>
+        </div>
+        <div class="modal-body">
+          <p class="modal-warn" id="delmap-warn-text">選択したマップディレクトリを完全に削除します。よろしいですか？</p>
+          <p class="modal-note">ディレクトリ内の map.pcd / map.pgm / map.yaml 等がすべて削除されます。この操作は元に戻せません。</p>
+          <div class="modal-status-box delbag-target-list" id="delmap-target-list"></div>
+        </div>
+        <div class="modal-footer">
+          <button class="solid-btn" id="btn-delmap-cancel">キャンセル</button>
+          <button class="solid-btn danger" id="btn-delmap-confirm">削除を実行</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Main Workspace -->
     <main class="workspace">
       <!-- 3D View Container (Global / Local / Split) -->
@@ -332,15 +351,81 @@
         <div class="log-list" id="log-list-full"></div>
       </section>
 
-      <!-- Unified Management Tab (Rosbags + YAML Parameters) -->
+      <!-- Unified Management Tab (Saved Maps + Rosbags + YAML Parameters) -->
       <section class="view-pane" id="pane-manage">
         <div class="manage-subtabs" role="tablist">
-          <button class="manage-subtab active" id="subtab-bags" data-subtab="bags">Rosbags 管理</button>
+          <button class="manage-subtab active" id="subtab-maps" data-subtab="maps">Maps 管理</button>
+          <button class="manage-subtab" id="subtab-bags" data-subtab="bags">Rosbags 管理</button>
           <button class="manage-subtab" id="subtab-params" data-subtab="params">Parameters (YAML)</button>
         </div>
 
+        <!-- Sub-panel 0: Saved Maps Management (3D PCD + 2D PGM Preview & Delete) -->
+        <div class="manage-subpane active" id="manage-panel-maps">
+          <div class="bagmgr-toolbar">
+            <div class="bagmgr-dir-row">
+              <label for="mapmgr-dir-input">Dir</label>
+              <input type="text" id="mapmgr-dir-input" value="~/map" placeholder="~/map" />
+              <button class="mini-btn" id="btn-mapmgr-refresh" title="Reload saved maps directory">&#x21bb; Reload</button>
+            </div>
+            <div class="bagmgr-actions-row">
+              <input type="text" id="mapmgr-search" class="log-search" placeholder="Filter map name..." />
+              <div class="bagmgr-btn-group">
+                <button class="mini-btn" id="btn-mapmgr-select-all">Select All</button>
+                <button class="mini-btn" id="btn-mapmgr-clear-sel">Clear</button>
+                <button class="mini-btn danger" id="btn-mapmgr-delete-selected" disabled>Delete Selected (0)</button>
+              </div>
+            </div>
+            <div class="bagmgr-summary" id="mapmgr-summary">Loading...</div>
+          </div>
+
+          <div class="mapmgr-workspace" id="mapmgr-workspace">
+            <div class="mapmgr-sidebar" id="mapmgr-list">
+              <div class="topic-empty">Maps 管理タブを開くとディレクトリを読み込みます...</div>
+            </div>
+            <div class="mapmgr-splitter" id="mapmgr-splitter" title="Drag to resize"></div>
+            <div class="mapmgr-viewer">
+              <div class="mapmgr-viewer-bar">
+                <div class="mapmgr-viewer-title-wrap">
+                  <span class="mapmgr-viewer-name" id="mapmgr-active-name">マップを選択してください</span>
+                  <span class="mapmgr-viewer-meta" id="mapmgr-active-meta">左の一覧からクリックすると 3D 点群マップ・2D マップを表示します</span>
+                </div>
+                <div class="mapmgr-viewer-controls">
+                  <div class="mapmgr-mode-group" role="group" aria-label="Preview layout">
+                    <button class="mini-btn active" id="btn-mapview-split" data-map-mode="split">3D + 2D</button>
+                    <button class="mini-btn" id="btn-mapview-3d" data-map-mode="3d">3D</button>
+                    <button class="mini-btn" id="btn-mapview-2d" data-map-mode="2d">2D</button>
+                  </div>
+                  <label class="ctrl-check inline mapmgr-pt-ctrl" title="3D Point Size">
+                    <span>Pt</span>
+                    <input type="range" id="mapview-pt-size" min="1.0" max="8.0" step="0.5" value="2.5" />
+                  </label>
+                  <label class="ctrl-check inline" title="Show 2D occupancy map under 3D point cloud">
+                    <input type="checkbox" id="mapview-overlay-2d" checked />
+                    <span>2D床</span>
+                  </label>
+                  <button class="mini-btn" id="btn-mapview-fit" disabled title="Fit 3D & 2D view">Fit</button>
+                  <button class="mini-btn danger" id="btn-mapview-delete-active" disabled title="Delete currently displayed map">Delete</button>
+                </div>
+              </div>
+
+              <div class="mapmgr-preview-grid" id="mapmgr-preview-grid" data-mode="split">
+                <div class="mapmgr-canvas-box" id="mapview-box-3d">
+                  <div class="viewport-badge" id="mapview-badge-3d">3D Point Cloud (map.pcd)</div>
+                  <canvas id="canvas-map-3d"></canvas>
+                  <div class="mapmgr-placeholder" id="mapview-status-3d">左の一覧からマップを選択してください</div>
+                </div>
+                <div class="mapmgr-canvas-box" id="mapview-box-2d">
+                  <div class="viewport-badge" id="mapview-badge-2d">2D Occupancy Grid (map.pgm)</div>
+                  <canvas id="canvas-map-2d"></canvas>
+                  <div class="mapmgr-placeholder" id="mapview-status-2d">左の一覧からマップを選択してください</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- Sub-panel 1: Rosbags Management -->
-        <div class="manage-subpane active" id="manage-panel-bags">
+        <div class="manage-subpane" id="manage-panel-bags">
           <div class="bagmgr-toolbar">
             <div class="bagmgr-dir-row">
               <label for="bagmgr-dir-input">Dir</label>

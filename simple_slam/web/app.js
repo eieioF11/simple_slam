@@ -145,7 +145,28 @@
         search: "",
         pendingDeleteNames: [],
       },
-      manageSubtab: "bags", // "bags" | "params"
+      mapMgr: {
+        dirInitialized: false,
+        dir: "~/map",
+        resolvedDir: "",
+        exists: true,
+        maps: [],
+        totalBytes: 0,
+        diskFreeGb: 0,
+        diskTotalGb: 0,
+        selected: new Set(),
+        search: "",
+        activeName: "",
+        pendingDeleteNames: [],
+        previewMode: "split", // "split" | "3d" | "2d"
+        pointSize: 2.5,
+        show2dOverlay: true,
+        loadSeq: 0,
+        abortCtrl: null,
+        active3dInfo: "",
+        active2dInfo: "",
+      },
+      manageSubtab: "maps", // "maps" | "bags" | "params"
       cfgMgr: {
         dirInitialized: false,
         files: [],
@@ -260,6 +281,14 @@
         yaw: -Math.PI * 0.75,
         pitch: 0.65,
         distance: mode === "local" ? 18 : 35,
+      };
+      this.preview = {
+        zMin: -1.0,
+        zMax: 4.0,
+        pointSize: 2.5,
+        showGrid2d: true,
+        boundsCenter: [0, 0, 0],
+        boundsDist: 25,
       };
 
       this.buffers = {
@@ -483,10 +512,69 @@
     }
 
     resetCamera(center) {
+      if (this.mode === "preview") {
+        const c = center || this.preview.boundsCenter;
+        this.cam.target = [c[0], c[1], c[2]];
+        this.cam.yaw = -Math.PI * 0.75;
+        this.cam.pitch = 0.65;
+        this.cam.distance = Math.max(3.0, this.preview.boundsDist || 25);
+        return;
+      }
       this.cam.target = [center[0], center[1], center[2]];
       this.cam.yaw = -Math.PI * 0.75;
       this.cam.pitch = state.cameraMode === "topdown" ? Math.PI * 0.495 : 0.65;
       this.cam.distance = this.mode === "local" ? 18 : 35;
+    }
+
+    fitPointCloud(floats, count) {
+      if (!floats || count <= 0) {
+        this.preview.boundsCenter = [0, 0, 0];
+        this.preview.boundsDist = 25;
+        this.resetCamera();
+        return;
+      }
+      let minX = Infinity, maxX = -Infinity;
+      let minY = Infinity, maxY = -Infinity;
+      let minZ = Infinity, maxZ = -Infinity;
+      const step = Math.max(1, Math.floor(count / 4000));
+      const zSamples = [];
+      for (let i = 0; i < count; i += step) {
+        const x = floats[i * 3];
+        const y = floats[i * 3 + 1];
+        const z = floats[i * 3 + 2];
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+        zSamples.push(z);
+      }
+      if (!Number.isFinite(minX)) return;
+      zSamples.sort((a, b) => a - b);
+      const zLow = zSamples[Math.floor(zSamples.length * 0.02)] ?? minZ;
+      const zHigh = zSamples[Math.min(zSamples.length - 1, Math.floor(zSamples.length * 0.98))] ?? maxZ;
+      this.preview.zMin = zLow;
+      this.preview.zMax = zHigh > zLow + 0.1 ? zHigh : zLow + 1.0;
+
+      const cx = (minX + maxX) * 0.5;
+      const cy = (minY + maxY) * 0.5;
+      const cz = (minZ + maxZ) * 0.5;
+      const radius = Math.max(1.5, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.5);
+      this.preview.boundsCenter = [cx, cy, cz];
+      this.preview.boundsDist = Math.min(350, Math.max(4.0, radius * 1.9));
+      this.resetCamera();
+    }
+
+    fitGridBounds(meta) {
+      if (!meta || this.buffers.global.count > 0) return;
+      const cx = meta.originX + meta.width * meta.resolution * 0.5;
+      const cy = meta.originY + meta.height * meta.resolution * 0.5;
+      const span = Math.max(meta.width, meta.height) * meta.resolution;
+      this.preview.boundsCenter = [cx, cy, 0];
+      this.preview.boundsDist = Math.min(350, Math.max(4.0, span * 1.1));
+      this.resetCamera();
     }
 
     clearAll() {
@@ -511,7 +599,7 @@
 
     _pan(dx, dy) {
       const scale = this.cam.distance * 0.0018;
-      const isTopDown = (state.cameraMode === "topdown" || state.followMode === "topdown");
+      const isTopDown = this.mode !== "preview" && (state.cameraMode === "topdown" || state.followMode === "topdown");
       const yaw = isTopDown ? -Math.PI * 0.5 : this.cam.yaw;
       const sinY = Math.sin(yaw);
       const cosY = Math.cos(yaw);
@@ -526,7 +614,7 @@
     }
 
     _orbit(dx, dy) {
-      if (state.cameraMode === "topdown" || state.followMode === "topdown") {
+      if (this.mode !== "preview" && (state.cameraMode === "topdown" || state.followMode === "topdown")) {
         this._pan(dx, dy);
         return;
       }
@@ -583,7 +671,7 @@
         if (e.touches.length === 1) {
           const now = Date.now();
           if (now - lastTapTime < 280) {
-            this.resetCamera(state.robotPos);
+            this.resetCamera(this.mode === "preview" ? null : state.robotPos);
             lastTapTime = 0;
           } else {
             lastTapTime = now;
@@ -638,13 +726,13 @@
       this.resize();
       const gl = this.gl;
 
-      if (state.hasPose && (state.followMode === "lookat" || state.followMode === "topdown")) {
+      if (this.mode !== "preview" && state.hasPose && (state.followMode === "lookat" || state.followMode === "topdown")) {
         this.cam.target[0] = state.robotPos[0];
         this.cam.target[1] = state.robotPos[1];
         this.cam.target[2] = state.robotPos[2];
       }
 
-      const isTopDown = (state.cameraMode === "topdown" || state.followMode === "topdown");
+      const isTopDown = this.mode !== "preview" && (state.cameraMode === "topdown" || state.followMode === "topdown");
       const pitch = isTopDown ? Math.PI * 0.495 : this.cam.pitch;
       const yaw = isTopDown ? -Math.PI * 0.5 : this.cam.yaw;
 
@@ -667,6 +755,20 @@
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+      if (this.mode === "preview") {
+        this._drawColoredLines(this.buffers.floor, vp, 0.9);
+        if (this.preview.showGrid2d && this.buffers.quad.hasData) {
+          this._drawGridQuad(vp, 0.72);
+        }
+        if (this.buffers.global.count > 0) {
+          this._drawPoints(this.buffers.global, vp, this.preview.pointSize * dpr, 1, [1, 1, 1, 1], this.preview.zMin, this.preview.zMax);
+        }
+        this._drawColoredLines(this.buffers.axes, vp, 0.9);
+        return;
+      }
+
       // 1. Ground Reference Grid
       if (state.layers.floor) {
         this._drawColoredLines(this.buffers.floor, vp, 1.0);
@@ -678,7 +780,6 @@
       }
 
       // 3. Point Clouds
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const ptSz = state.pointSize * dpr;
 
       if (this.mode === "global") {
@@ -720,7 +821,7 @@
       }
     }
 
-    _drawPoints(buf, mvp, pointSize, colorMode, flatColor) {
+    _drawPoints(buf, mvp, pointSize, colorMode, flatColor, zMinOverride = null, zMaxOverride = null) {
       const gl = this.gl;
       const p = this.progPoints;
       gl.useProgram(p);
@@ -728,8 +829,8 @@
       gl.uniform1f(gl.getUniformLocation(p, "u_pointSize"), pointSize);
       gl.uniform1i(gl.getUniformLocation(p, "u_colorMode"), colorMode);
       gl.uniform4fv(gl.getUniformLocation(p, "u_flatColor"), flatColor);
-      gl.uniform1f(gl.getUniformLocation(p, "u_zMin"), state.zMin);
-      gl.uniform1f(gl.getUniformLocation(p, "u_zMax"), state.zMax);
+      gl.uniform1f(gl.getUniformLocation(p, "u_zMin"), zMinOverride !== null ? zMinOverride : state.zMin);
+      gl.uniform1f(gl.getUniformLocation(p, "u_zMax"), zMaxOverride !== null ? zMaxOverride : state.zMax);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, buf.vbo);
       const loc = gl.getAttribLocation(p, "a_pos");
@@ -801,8 +902,10 @@
   // 5. Interactive 2D Occupancy Grid Renderer (Pan/Zoom + Path + Robot Arrow)
   // =========================================================================
   class GridMap2D {
-    constructor(canvas) {
+    constructor(canvas, opts = {}) {
       this.canvas = canvas;
+      this.isPreview = Boolean(opts.isPreview);
+      this.infoElId = opts.infoElId !== undefined ? opts.infoElId : "grid-info";
       this.ctx = canvas.getContext("2d");
       this.offscreen = document.createElement("canvas");
       this.offCtx = this.offscreen.getContext("2d");
@@ -814,7 +917,7 @@
       this._bindInteractions();
     }
 
-    updateMap(meta, rgbaBottomUp) {
+    updateMap(meta, rgbaBottomUp, forceFit = false) {
       this.meta = meta;
       this.offscreen.width = meta.width;
       this.offscreen.height = meta.height;
@@ -828,10 +931,14 @@
       }
       this.offCtx.putImageData(imgData, 0, 0);
 
-      document.getElementById("grid-info").textContent =
-        `Size: ${meta.width}x${meta.height} | Res: ${meta.resolution.toFixed(3)} m/px | Origin: (${meta.originX.toFixed(2)}, ${meta.originY.toFixed(2)})`;
+      if (this.infoElId) {
+        const el = document.getElementById(this.infoElId);
+        if (el) {
+          el.textContent = `Size: ${meta.width}x${meta.height} | Res: ${meta.resolution.toFixed(3)} m/px | Origin: (${meta.originX.toFixed(2)}, ${meta.originY.toFixed(2)})`;
+        }
+      }
 
-      if (!this.initializedView) {
+      if (forceFit || !this.initializedView) {
         this.fitToView();
         this.initializedView = true;
       }
@@ -866,7 +973,10 @@
       this.offCtx.clearRect(0, 0, 1, 1);
       this.ctx.fillStyle = "#161b24";
       this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
-      document.getElementById("grid-info").textContent = "Waiting for /map OccupancyGrid...";
+      if (this.infoElId) {
+        const el = document.getElementById(this.infoElId);
+        if (el) el.textContent = "Waiting for /map OccupancyGrid...";
+      }
     }
 
     worldToCanvas(wx, wy) {
@@ -888,6 +998,27 @@
       ctx.imageSmoothingEnabled = false;
       ctx.drawImage(this.offscreen, this.offsetX, this.offsetY, this.meta.width * this.scale, this.meta.height * this.scale);
       ctx.restore();
+
+      if (this.isPreview) {
+        // Draw subtle world origin (0,0) axes marker for saved 2D maps
+        const [ox, oy] = this.worldToCanvas(0, 0);
+        const [xx, xy] = this.worldToCanvas(1.0, 0);
+        const [yx, yy] = this.worldToCanvas(0, 1.0);
+        ctx.save();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "#ef4444";
+        ctx.beginPath();
+        ctx.moveTo(ox, oy);
+        ctx.lineTo(xx, xy);
+        ctx.stroke();
+        ctx.strokeStyle = "#22c55e";
+        ctx.beginPath();
+        ctx.moveTo(ox, oy);
+        ctx.lineTo(yx, yy);
+        ctx.stroke();
+        ctx.restore();
+        return;
+      }
 
       // Overlay Optimized Path
       if (state.pathData && state.pathData.length >= 6) {
@@ -1026,9 +1157,11 @@
   // =========================================================================
   // 6. Initialize Scenes & Top Bar UI
   // =========================================================================
-  const globalScene = new SlamScene3D(document.getElementById("canvas-global"), "global");
-  const localScene  = new SlamScene3D(document.getElementById("canvas-local"), "local");
-  const grid2d      = new GridMap2D(document.getElementById("canvas-grid2d"));
+  const globalScene     = new SlamScene3D(document.getElementById("canvas-global"), "global");
+  const localScene      = new SlamScene3D(document.getElementById("canvas-local"), "local");
+  const grid2d          = new GridMap2D(document.getElementById("canvas-grid2d"));
+  const savedMapScene3D = new SlamScene3D(document.getElementById("canvas-map-3d"), "preview");
+  const savedMapGrid2D  = new GridMap2D(document.getElementById("canvas-map-2d"), { isPreview: true, infoElId: null });
 
   function buildViewTabs() {
     const nav = document.getElementById("view-tabs");
@@ -1123,6 +1256,8 @@
     globalScene.resize();
     localScene.resize();
     grid2d.resize();
+    savedMapScene3D.resize();
+    savedMapGrid2D.resize();
   }
 
   window.addEventListener("resize", resizeAllCanvases);
@@ -1345,45 +1480,50 @@
     ws.send(JSON.stringify(Object.assign({ type: "action", id }, payload)));
   }
 
+  function decodeOccupancyGridFrame(buf) {
+    if (buf.byteLength < 28) return null;
+    const view = new DataView(buf);
+    const width = view.getUint32(4, true);
+    const height = view.getUint32(8, true);
+    const resolution = view.getFloat32(12, true);
+    const originX = view.getFloat32(16, true);
+    const originY = view.getFloat32(20, true);
+    const originZ = view.getFloat32(24, true);
+    const cellCount = width * height;
+    if (width === 0 || height === 0 || buf.byteLength < 28 + cellCount) return null;
+
+    const cells = new Int8Array(buf, 28, cellCount);
+    const rgba = new Uint8Array(cellCount * 4);
+    for (let i = 0; i < cellCount; i++) {
+      const val = cells[i];
+      let c = 127, a = 180;
+      if (val === -1) {
+        c = 90; a = 90;
+      } else if (val === 0) {
+        c = 235; a = 210;
+      } else if (val >= 100) {
+        c = 10; a = 255;
+      } else {
+        c = Math.max(0, Math.min(255, 255 - Math.floor((val * 255) / 100)));
+        a = 230;
+      }
+      const o = i * 4;
+      rgba[o] = c; rgba[o + 1] = c; rgba[o + 2] = c; rgba[o + 3] = a;
+    }
+    return { meta: { width, height, resolution, originX, originY, originZ }, rgba };
+  }
+
   function handleBinaryFrame(buf) {
     if (buf.byteLength < 8) return;
     const view = new DataView(buf);
     const msgType = view.getUint8(0);
 
     if (msgType === BIN_TYPE.GRID_MAP) {
-      if (buf.byteLength < 28) return;
-      const width = view.getUint32(4, true);
-      const height = view.getUint32(8, true);
-      const resolution = view.getFloat32(12, true);
-      const originX = view.getFloat32(16, true);
-      const originY = view.getFloat32(20, true);
-      const originZ = view.getFloat32(24, true);
-      const cellCount = width * height;
-      if (buf.byteLength < 28 + cellCount) return;
-
-      const cells = new Int8Array(buf, 28, cellCount);
-      const rgba = new Uint8Array(cellCount * 4);
-      for (let i = 0; i < cellCount; i++) {
-        const val = cells[i];
-        let c = 127, a = 180;
-        if (val === -1) {
-          c = 90; a = 90;
-        } else if (val === 0) {
-          c = 235; a = 210;
-        } else if (val >= 100) {
-          c = 10; a = 255;
-        } else {
-          c = Math.max(0, Math.min(255, 255 - Math.floor((val * 255) / 100)));
-          a = 230;
-        }
-        const o = i * 4;
-        rgba[o] = c; rgba[o + 1] = c; rgba[o + 2] = c; rgba[o + 3] = a;
-      }
-
-      const meta = { width, height, resolution, originX, originY, originZ };
-      state.gridMeta = meta;
-      globalScene.uploadGridTexture(meta, rgba);
-      grid2d.updateMap(meta, rgba);
+      const decoded = decodeOccupancyGridFrame(buf);
+      if (!decoded) return;
+      state.gridMeta = decoded.meta;
+      globalScene.uploadGridTexture(decoded.meta, decoded.rgba);
+      grid2d.updateMap(decoded.meta, decoded.rgba);
       return;
     }
 
@@ -1431,6 +1571,9 @@
         break;
       case "rosbag_list":
         handleRosbagList(msg);
+        break;
+      case "map_list":
+        handleMapList(msg);
         break;
       case "config_list":
         handleConfigList(msg);
@@ -1483,11 +1626,14 @@
         } else if (msg.id === "rosbag_delete") {
           document.getElementById("btn-delbag-confirm").disabled = false;
           closeDeleteBagsModal();
+        } else if (msg.id === "map_delete") {
+          document.getElementById("btn-delmap-confirm").disabled = false;
+          closeDeleteMapsModal();
         } else if (msg.id === "config_save_params" || msg.id === "config_save_raw") {
           updateCfgSaveButtons();
         }
         // Refresh actions don't need noisy toasts unless explicitly triggered or failed
-        if ((msg.id === "refresh_topics" || msg.id === "rosbag_list" || msg.id === "config_read") && msg.success) {
+        if ((msg.id === "refresh_topics" || msg.id === "rosbag_list" || msg.id === "map_list" || msg.id === "config_read") && msg.success) {
           break;
         }
         if (msg.id === "config_list" && msg.success && !state.system.cfgMgr.showListToast) {
@@ -1838,6 +1984,16 @@
         state.system.bagMgr.dir = initDir;
         state.system.dirInitialized = true;
       }
+    }
+
+    // 3.5 Saved Map default dir
+    if (msg.maps && !state.system.mapMgr.dirInitialized) {
+      const savedMapDir = localStorage.getItem("simple_slam_map_dir");
+      const initMapDir = savedMapDir || msg.maps.default_dir || "~/map";
+      const mapDirInput = document.getElementById("mapmgr-dir-input");
+      if (mapDirInput) mapDirInput.value = initMapDir;
+      state.system.mapMgr.dir = initMapDir;
+      state.system.mapMgr.dirInitialized = true;
     }
 
     // 4. Active ROS 2 Topics
@@ -2285,6 +2441,7 @@
       closeAllPopovers();
       closeShutdownModal();
       closeDeleteBagsModal();
+      closeDeleteMapsModal();
     }
   });
 
@@ -2603,6 +2760,442 @@
   });
 
   // =========================================================================
+  // 8.65 Saved Maps Management Tab (List, 3D/2D Preview & Delete)
+  // =========================================================================
+  function requestMapList() {
+    const dirInput = document.getElementById("mapmgr-dir-input");
+    const dir = (dirInput.value || localStorage.getItem("simple_slam_map_dir") || "~/map").trim();
+    dirInput.value = dir;
+    state.system.mapMgr.dir = dir;
+    localStorage.setItem("simple_slam_map_dir", dir);
+    sendServerAction("map_list", { dir });
+  }
+
+  function handleMapList(msg) {
+    const mgr = state.system.mapMgr;
+    mgr.dir = msg.dir || mgr.dir;
+    mgr.resolvedDir = msg.resolved_dir || mgr.dir;
+    mgr.exists = Boolean(msg.exists);
+    mgr.maps = Array.isArray(msg.maps) ? msg.maps : [];
+    mgr.totalBytes = Number(msg.total_bytes) || 0;
+    mgr.diskFreeGb = Number(msg.disk_free_gb) || 0;
+    mgr.diskTotalGb = Number(msg.disk_total_gb) || 0;
+
+    const validNames = new Set(mgr.maps.map((m) => m.name));
+    for (const n of Array.from(mgr.selected)) {
+      if (!validNames.has(n)) mgr.selected.delete(n);
+    }
+    if (mgr.activeName && !validNames.has(mgr.activeName)) {
+      clearSavedMapPreview();
+    }
+    renderMapList();
+  }
+
+  function updateMapMgrButtons() {
+    const mgr = state.system.mapMgr;
+    const cnt = mgr.selected.size;
+    const btn = document.getElementById("btn-mapmgr-delete-selected");
+    btn.textContent = `Delete Selected (${cnt})`;
+    btn.disabled = cnt === 0;
+    document.getElementById("btn-mapview-fit").disabled = !mgr.activeName;
+    document.getElementById("btn-mapview-delete-active").disabled = !mgr.activeName;
+  }
+
+  function setMapPreviewPlaceholder(which, text, hidden) {
+    const el = document.getElementById(which === "3d" ? "mapview-status-3d" : "mapview-status-2d");
+    if (!el) return;
+    if (text !== null) el.textContent = text;
+    el.classList.toggle("hidden", Boolean(hidden));
+  }
+
+  function clearSavedMapPreview() {
+    const mgr = state.system.mapMgr;
+    if (mgr.abortCtrl) {
+      mgr.abortCtrl.abort();
+      mgr.abortCtrl = null;
+    }
+    mgr.loadSeq++;
+    mgr.activeName = "";
+    mgr.active3dInfo = "";
+    mgr.active2dInfo = "";
+    savedMapScene3D.clearAll();
+    savedMapGrid2D.clear();
+    document.getElementById("mapmgr-active-name").textContent = "マップを選択してください";
+    document.getElementById("mapmgr-active-meta").textContent = "左の一覧からクリックすると 3D 点群マップ・2D マップを表示します";
+    document.getElementById("mapview-badge-3d").textContent = "3D Point Cloud (map.pcd)";
+    document.getElementById("mapview-badge-2d").textContent = "2D Occupancy Grid (map.pgm)";
+    setMapPreviewPlaceholder("3d", "左の一覧からマップを選択してください", false);
+    setMapPreviewPlaceholder("2d", "左の一覧からマップを選択してください", false);
+    updateMapMgrButtons();
+  }
+
+  function updateActiveMapMetaLine() {
+    const mgr = state.system.mapMgr;
+    const parts = [];
+    if (mgr.active3dInfo) parts.push(mgr.active3dInfo);
+    if (mgr.active2dInfo) parts.push(mgr.active2dInfo);
+    document.getElementById("mapmgr-active-meta").textContent = parts.length > 0 ? parts.join("  |  ") : "Loading...";
+  }
+
+  async function loadSavedMapPreview(mapEntry) {
+    const mgr = state.system.mapMgr;
+    if (!mapEntry) return;
+    if (mgr.abortCtrl) {
+      mgr.abortCtrl.abort();
+    }
+    const ctrl = new AbortController();
+    mgr.abortCtrl = ctrl;
+    const seq = ++mgr.loadSeq;
+    mgr.activeName = mapEntry.name;
+    mgr.active3dInfo = mapEntry.has_3d ? "3D: Loading..." : "3D: なし";
+    mgr.active2dInfo = mapEntry.has_2d ? "2D: Loading..." : "2D: なし";
+
+    document.getElementById("mapmgr-active-name").textContent = mapEntry.name;
+    updateActiveMapMetaLine();
+    document.getElementById("mapview-badge-3d").textContent = `3D Point Cloud (${mapEntry.pcd_file || "none"})`;
+    document.getElementById("mapview-badge-2d").textContent = `2D Occupancy Grid (${mapEntry.pgm_file || "none"})`;
+
+    savedMapScene3D.clearAll();
+    savedMapGrid2D.clear();
+    setMapPreviewPlaceholder("3d", mapEntry.has_3d ? "3D 点群マップを読み込み中..." : "このマップには 3D 点群 (map.pcd) がありません", false);
+    setMapPreviewPlaceholder("2d", mapEntry.has_2d ? "2D マップを読み込み中..." : "このマップには 2D マップ (map.pgm) がありません", false);
+
+    // Highlight active card without resetting scroll position
+    document.querySelectorAll("#mapmgr-list .map-card").forEach((el) => {
+      el.classList.toggle("viewing", el.dataset.mapName === mapEntry.name);
+    });
+    updateMapMgrButtons();
+
+    const q = `dir=${encodeURIComponent(mgr.dir)}&name=${encodeURIComponent(mapEntry.name)}`;
+
+    const load3d = async () => {
+      if (!mapEntry.has_3d) return;
+      try {
+        const res = await fetch(`/api/maps/cloud?${q}`, { signal: ctrl.signal, cache: "no-store" });
+        if (mgr.loadSeq !== seq) return;
+        if (!res.ok) {
+          const msg = await res.text();
+          mgr.active3dInfo = "3D: 読込失敗";
+          setMapPreviewPlaceholder("3d", `3D 読込エラー: ${msg}`, false);
+          updateActiveMapMetaLine();
+          return;
+        }
+        const totalPts = Number(res.headers.get("X-Map-Total-Points")) || 0;
+        const buf = await res.arrayBuffer();
+        if (mgr.loadSeq !== seq) return;
+        if (buf.byteLength < 8) {
+          mgr.active3dInfo = "3D: 0 pts";
+          setMapPreviewPlaceholder("3d", "点群が空です", false);
+          updateActiveMapMetaLine();
+          return;
+        }
+        const view = new DataView(buf);
+        const count = view.getUint32(4, true);
+        if (count === 0 || buf.byteLength < 8 + count * 12) {
+          mgr.active3dInfo = "3D: 0 pts";
+          setMapPreviewPlaceholder("3d", "点群が空です", false);
+          updateActiveMapMetaLine();
+          return;
+        }
+        const floats = new Float32Array(buf, 8, count * 3);
+        savedMapScene3D.uploadFloat32("global", floats, count);
+        savedMapScene3D.fitPointCloud(floats, count);
+        const suffix = totalPts > count ? ` / ${totalPts.toLocaleString()} total` : "";
+        mgr.active3dInfo = `3D: ${count.toLocaleString()} pts${suffix}`;
+        document.getElementById("mapview-badge-3d").textContent = `3D Point Cloud (${count.toLocaleString()} pts)`;
+        setMapPreviewPlaceholder("3d", "", true);
+        updateActiveMapMetaLine();
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (mgr.loadSeq !== seq) return;
+        mgr.active3dInfo = "3D: 読込エラー";
+        setMapPreviewPlaceholder("3d", "3D 点群の読み込みに失敗しました", false);
+        updateActiveMapMetaLine();
+      }
+    };
+
+    const load2d = async () => {
+      if (!mapEntry.has_2d) return;
+      try {
+        const res = await fetch(`/api/maps/grid?${q}`, { signal: ctrl.signal, cache: "no-store" });
+        if (mgr.loadSeq !== seq) return;
+        if (!res.ok) {
+          const msg = await res.text();
+          mgr.active2dInfo = "2D: 読込失敗";
+          setMapPreviewPlaceholder("2d", `2D 読込エラー: ${msg}`, false);
+          updateActiveMapMetaLine();
+          return;
+        }
+        const buf = await res.arrayBuffer();
+        if (mgr.loadSeq !== seq) return;
+        const decoded = decodeOccupancyGridFrame(buf);
+        if (!decoded) {
+          mgr.active2dInfo = "2D: 解析失敗";
+          setMapPreviewPlaceholder("2d", "2D グリッドデータの解析に失敗しました", false);
+          updateActiveMapMetaLine();
+          return;
+        }
+        savedMapGrid2D.updateMap(decoded.meta, decoded.rgba, true);
+        savedMapScene3D.uploadGridTexture(decoded.meta, decoded.rgba);
+        savedMapScene3D.fitGridBounds(decoded.meta);
+        const m = decoded.meta;
+        mgr.active2dInfo = `2D: ${m.width}x${m.height} (${m.resolution.toFixed(3)} m/px)`;
+        document.getElementById("mapview-badge-2d").textContent =
+          `2D Grid (${m.width}x${m.height}, ${m.resolution.toFixed(2)}m/px)`;
+        setMapPreviewPlaceholder("2d", "", true);
+        updateActiveMapMetaLine();
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (mgr.loadSeq !== seq) return;
+        mgr.active2dInfo = "2D: 読込エラー";
+        setMapPreviewPlaceholder("2d", "2D マップの読み込みに失敗しました", false);
+        updateActiveMapMetaLine();
+      }
+    };
+
+    await Promise.all([load3d(), load2d()]);
+    resizeAllCanvases();
+  }
+
+  function renderMapList() {
+    const mgr = state.system.mapMgr;
+    const summaryEl = document.getElementById("mapmgr-summary");
+    const listEl = document.getElementById("mapmgr-list");
+    const prevScroll = listEl.scrollTop;
+
+    if (!mgr.exists) {
+      summaryEl.textContent = `Directory not found: ${mgr.resolvedDir}`;
+      listEl.innerHTML = `<div class="topic-empty">ディレクトリが存在しません: ${mgr.resolvedDir}</div>`;
+      updateMapMgrButtons();
+      return;
+    }
+
+    summaryEl.textContent =
+      `${mgr.resolvedDir}  |  ${mgr.maps.length} map(s) (${formatBytes(mgr.totalBytes)})  |  Free: ${mgr.diskFreeGb.toFixed(1)} / ${mgr.diskTotalGb.toFixed(1)} GB`;
+
+    const q = mgr.search;
+    listEl.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    let visible = 0;
+
+    for (const mp of mgr.maps) {
+      if (q && !mp.name.toLowerCase().includes(q)) continue;
+      visible++;
+
+      const card = document.createElement("div");
+      card.className = "map-card" + (mgr.selected.has(mp.name) ? " selected" : "") + (mgr.activeName === mp.name ? " viewing" : "");
+      card.dataset.mapName = mp.name;
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = mgr.selected.has(mp.name);
+      cb.addEventListener("click", (e) => e.stopPropagation());
+      cb.addEventListener("change", () => {
+        if (cb.checked) mgr.selected.add(mp.name);
+        else mgr.selected.delete(mp.name);
+        card.classList.toggle("selected", cb.checked);
+        updateMapMgrButtons();
+      });
+
+      const info = document.createElement("div");
+      info.className = "bag-card-info";
+      info.addEventListener("click", () => loadSavedMapPreview(mp));
+
+      const title = document.createElement("div");
+      title.className = "bag-card-title";
+
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "bag-name";
+      nameSpan.textContent = mp.name;
+      title.appendChild(nameSpan);
+
+      if (mp.has_3d) {
+        const b3d = document.createElement("span");
+        b3d.className = "bag-badge map-badge-3d";
+        b3d.textContent = "3D PCD";
+        title.appendChild(b3d);
+      }
+      if (mp.has_2d) {
+        const b2d = document.createElement("span");
+        b2d.className = "bag-badge map-badge-2d";
+        b2d.textContent = "2D PGM";
+        title.appendChild(b2d);
+      }
+      if (!mp.has_3d && !mp.has_2d) {
+        const bEmpty = document.createElement("span");
+        bEmpty.className = "bag-badge incomplete";
+        bEmpty.textContent = "EMPTY";
+        title.appendChild(bEmpty);
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "bag-meta";
+      const resStr = mp.grid_resolution > 0 ? `<span>${mp.grid_resolution.toFixed(2)}m/px</span>` : "";
+      meta.innerHTML = `<span class="bag-size">${formatBytes(mp.size_bytes)}</span>${resStr}<span>${mp.modified || "-"}</span>`;
+
+      info.appendChild(title);
+      info.appendChild(meta);
+
+      const delBtn = document.createElement("button");
+      delBtn.className = "mini-btn danger";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openDeleteMapsModal([mp.name]);
+      });
+
+      card.appendChild(cb);
+      card.appendChild(info);
+      card.appendChild(delBtn);
+      frag.appendChild(card);
+    }
+
+    if (visible === 0) {
+      const empty = document.createElement("div");
+      empty.className = "topic-empty";
+      empty.textContent = mgr.maps.length === 0 ? "このディレクトリに保存済みマップはありません。" : "条件に一致するマップがありません。";
+      listEl.appendChild(empty);
+    } else {
+      listEl.appendChild(frag);
+    }
+    listEl.scrollTop = prevScroll;
+    updateMapMgrButtons();
+  }
+
+  function setMapPreviewMode(mode) {
+    state.system.mapMgr.previewMode = mode;
+    document.getElementById("mapmgr-preview-grid").dataset.mode = mode;
+    document.querySelectorAll("[data-map-mode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.mapMode === mode);
+    });
+    requestAnimationFrame(() => {
+      savedMapScene3D.resize();
+      savedMapGrid2D.resize();
+      if (savedMapGrid2D.meta) savedMapGrid2D.fitToView();
+    });
+  }
+
+  function openDeleteMapsModal(names) {
+    if (!names || names.length === 0) return;
+    const mgr = state.system.mapMgr;
+    mgr.pendingDeleteNames = names.slice();
+    const byName = new Map(mgr.maps.map((m) => [m.name, m]));
+    let totalBytes = 0;
+    const lines = names.map((n) => {
+      const m = byName.get(n);
+      if (m) totalBytes += m.size_bytes;
+      const tags = m ? [m.has_3d ? "3D" : "", m.has_2d ? "2D" : ""].filter(Boolean).join("+") || "empty" : "?";
+      return `• ${n} [${tags}] (${m ? formatBytes(m.size_bytes) : "?"})`;
+    });
+    document.getElementById("delmap-warn-text").textContent =
+      `${names.length} 件の保存済みマップ（合計 ${formatBytes(totalBytes)}）を完全に削除しますか？`;
+    document.getElementById("delmap-target-list").textContent = lines.join("\n");
+    document.getElementById("btn-delmap-confirm").disabled = false;
+    document.getElementById("modal-delete-maps").classList.remove("hidden");
+  }
+
+  function closeDeleteMapsModal() {
+    document.getElementById("modal-delete-maps").classList.add("hidden");
+    state.system.mapMgr.pendingDeleteNames = [];
+  }
+
+  document.getElementById("btn-mapmgr-refresh").addEventListener("click", requestMapList);
+  document.getElementById("mapmgr-dir-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") requestMapList();
+  });
+  document.getElementById("mapmgr-search").addEventListener("input", (e) => {
+    state.system.mapMgr.search = e.target.value.toLowerCase();
+    renderMapList();
+  });
+  document.getElementById("btn-mapmgr-select-all").addEventListener("click", () => {
+    const mgr = state.system.mapMgr;
+    const q = mgr.search;
+    for (const m of mgr.maps) {
+      if (q && !m.name.toLowerCase().includes(q)) continue;
+      mgr.selected.add(m.name);
+    }
+    renderMapList();
+  });
+  document.getElementById("btn-mapmgr-clear-sel").addEventListener("click", () => {
+    state.system.mapMgr.selected.clear();
+    renderMapList();
+  });
+  document.getElementById("btn-mapmgr-delete-selected").addEventListener("click", () => {
+    openDeleteMapsModal(Array.from(state.system.mapMgr.selected));
+  });
+
+  document.querySelectorAll("[data-map-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => setMapPreviewMode(btn.dataset.mapMode));
+  });
+
+  document.getElementById("mapview-pt-size").addEventListener("input", (e) => {
+    const sz = parseFloat(e.target.value) || 2.5;
+    state.system.mapMgr.pointSize = sz;
+    savedMapScene3D.preview.pointSize = sz;
+  });
+
+  document.getElementById("mapview-overlay-2d").addEventListener("change", (e) => {
+    state.system.mapMgr.show2dOverlay = e.target.checked;
+    savedMapScene3D.preview.showGrid2d = e.target.checked;
+  });
+
+  document.getElementById("btn-mapview-fit").addEventListener("click", () => {
+    savedMapScene3D.resetCamera();
+    savedMapGrid2D.fitToView();
+  });
+
+  document.getElementById("btn-mapview-delete-active").addEventListener("click", () => {
+    if (state.system.mapMgr.activeName) {
+      openDeleteMapsModal([state.system.mapMgr.activeName]);
+    }
+  });
+
+  document.getElementById("btn-delmap-close").addEventListener("click", closeDeleteMapsModal);
+  document.getElementById("btn-delmap-cancel").addEventListener("click", closeDeleteMapsModal);
+  document.getElementById("modal-delete-maps").addEventListener("click", (e) => {
+    if (e.target.id === "modal-delete-maps") closeDeleteMapsModal();
+  });
+  document.getElementById("btn-delmap-confirm").addEventListener("click", () => {
+    const names = state.system.mapMgr.pendingDeleteNames;
+    if (!names || names.length === 0) return;
+    document.getElementById("btn-delmap-confirm").disabled = true;
+    sendServerAction("map_delete", {
+      dir: state.system.mapMgr.dir,
+      names,
+      confirm: true,
+    });
+  });
+
+  // Draggable vertical splitter for Maps sidebar
+  (() => {
+    const splitter = document.getElementById("mapmgr-splitter");
+    const sidebar = document.getElementById("mapmgr-list");
+    const wsEl = document.getElementById("mapmgr-workspace");
+    if (!splitter || !sidebar || !wsEl) return;
+    let dragging = false;
+    splitter.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      dragging = true;
+      splitter.classList.add("dragging");
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (!dragging) return;
+      const rect = wsEl.getBoundingClientRect();
+      const w = Math.max(210, Math.min(rect.width * 0.6, e.clientX - rect.left));
+      sidebar.style.width = `${Math.round(w)}px`;
+      savedMapScene3D.resize();
+      savedMapGrid2D.resize();
+    });
+    window.addEventListener("mouseup", () => {
+      if (!dragging) return;
+      dragging = false;
+      splitter.classList.remove("dragging");
+      savedMapScene3D.resize();
+      savedMapGrid2D.resize();
+    });
+  })();
+
+  // =========================================================================
   // 8.7 Manage Sub-tabs & YAML Parameter Editor
   // =========================================================================
   function activateManageSubtab(subtab) {
@@ -2610,10 +3203,17 @@
     document.querySelectorAll(".manage-subtab").forEach((el) => {
       el.classList.toggle("active", el.dataset.subtab === subtab);
     });
+    document.getElementById("manage-panel-maps").classList.toggle("active", subtab === "maps");
     document.getElementById("manage-panel-bags").classList.toggle("active", subtab === "bags");
     document.getElementById("manage-panel-params").classList.toggle("active", subtab === "params");
 
-    if (subtab === "bags") {
+    if (subtab === "maps") {
+      requestMapList();
+      requestAnimationFrame(() => {
+        savedMapScene3D.resize();
+        savedMapGrid2D.resize();
+      });
+    } else if (subtab === "bags") {
       requestRosbagList();
     } else if (subtab === "params") {
       requestConfigList(false);
@@ -3000,6 +3600,10 @@
       localScene.render();
     } else if (state.activeTab === "grid") {
       grid2d.render();
+    } else if (state.activeTab === "manage" && state.system.manageSubtab === "maps") {
+      const mode = state.system.mapMgr.previewMode;
+      if (mode !== "2d") savedMapScene3D.render();
+      if (mode !== "3d") savedMapGrid2D.render();
     }
 
     frameCount++;

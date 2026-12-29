@@ -20,6 +20,9 @@
       # rosbag のデフォルト保存ディレクトリ
       default_rosbag_dir: "~/rosbag"
 
+      # 保存済みマップ (map.pcd / map.pgm / map.yaml) のデフォルトディレクトリ
+      default_map_dir: "~/map"
+
       # PC シャットダウン用コマンド (空文字の場合は systemctl poweroff / sudo -n shutdown -h now を順に試行)
       shutdown_command: ""
 
