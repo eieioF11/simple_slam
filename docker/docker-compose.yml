@@ -1,45 +1,38 @@
-version: "2.3"
+x-build: &default-build
+  context: ..
+  dockerfile: docker/Dockerfile
+  args:
+    BUILD_JOBS: ${BUILD_JOBS:-2}
+
 services:
-
-  # bash
-  bash:
-    container_name: bash
-    image: ros:jazzy
-    network_mode: "host"
+  simple_slam:
+    build: *default-build
+    image: simple_slam:jazzy
+    container_name: simple_slam
+    network_mode: host
     ipc: host
-    command: bash -c "bash"
-    working_dir: /root/
-    volumes:
-      - ./ros2_ws:/root/ros2_ws
-      - /tmp/.X11-unix:/tmp/.X11-unix:rw
-      - /etc/localtime:/etc/localtime:ro
-      - /dev/input:/dev/input
-      - /dev/bus/usb/:/dev/bus/usb/:rw
-      - /tmp/.docker.xauth:/tmp/.docker.xauth:rw
     environment:
-      - XAUTHORITY=/tmp/.docker.xauth
-      - DISPLAY={$DISPLAY}
-      - QT_X11_NO_MITSHM=1
-      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID}
-    privileged: true
-    stdin_open: true
-    tty: true
-
-  # build
-  colcon-build:
-    container_name: colcon-build
-    image: ros:jazzy
-    working_dir: /root/ros2_ws
-    command: bash -c "colcon build --symlink-install --parallel-workers 3 --cmake-args -DCMAKE_BUILD_TYPE=Release"
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
     volumes:
-      - ./ros2_ws:/root/ros2_ws
-    tty: true
+      - ./maps:/root/map
+      - ./rosbags:/root/rosbag
+      - /etc/localtime:/etc/localtime:ro
+    command: >
+      ros2 launch simple_slam simple_slam.launch.py
+      web_port:=${WEB_PORT:-8080}
 
-  colcon-build-clean:
-    container_name: colcon-build
-    image: ros:jazzy
-    working_dir: /root/ros2_ws
-    command: bash -c "colcon build --symlink-install --parallel-workers 3 --cmake-clean-cache --cmake-args -DCMAKE_BUILD_TYPE=Release"
+  web_viewer:
+    build: *default-build
+    image: simple_slam:jazzy
+    container_name: simple_slam_web_viewer
+    network_mode: host
+    ipc: host
+    environment:
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
     volumes:
-      - ./ros2_ws:/root/ros2_ws
-    tty: true
+      - ./maps:/root/map
+      - ./rosbags:/root/rosbag
+      - /etc/localtime:/etc/localtime:ro
+    command: >
+      ros2 launch simple_slam web_viewer.launch.py
+      web_port:=${WEB_PORT:-8080}

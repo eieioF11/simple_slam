@@ -1,2 +1,11 @@
-#!/bin/sh
-docker build -t ros:jazzy .
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(dirname "${SCRIPT_DIR}")"
+
+docker build \
+  -f "${SCRIPT_DIR}/Dockerfile" \
+  -t simple_slam:jazzy \
+  "$@" \
+  "${REPO_ROOT}"

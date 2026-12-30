@@ -261,7 +261,21 @@ factor_graph_markers
 
 ## Docker
 
-A Docker Compose configuration is provided in `docker/docker-compose.yml`. It is intended as a development environment and may require host-specific workspace and display settings. The container setup is not a packaged ROS 2 deployment.
+A minimal multi-stage Dockerfile (`ros:jazzy-ros-core`, no desktop GUI / X11 / OpenGL / TBB dependencies) is provided under `docker/`:
+
+```bash
+# Build image (adjust BUILD_JOBS for your CPU / RAM)
+./docker/build.sh --build-arg BUILD_JOBS=4
+
+# Run SLAM + Web Viewer (open http://localhost:8080)
+docker run --rm -it --network host --ipc host \
+  -v ~/map:/root/map \
+  -v ~/rosbag:/root/rosbag \
+  simple_slam:jazzy
+
+# Or launch via Docker Compose
+docker compose -f docker/docker-compose.yml up simple_slam
+```
 
 ## Notes
 

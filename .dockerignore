@@ -1,0 +1,10 @@
+.git
+.github
+doc
+docker/maps
+docker/rosbags
+**/__pycache__
+**/*.pyc
+build
+install
+log
