@@ -43,9 +43,8 @@ package "simple_slam_container (component_container_mt / Intra-Process)" {
   component "PoseGraphOptimizer\n(GTSAM iSAM2)\nPoseGraphCore" as pgo
   component "MapBuilder\n(3D PCD + 2D Bayes Grid)\nMapBuilderCore" as mb
 
-  rectangle "Viewers (Optional / Standalone)" {
-    component "IridescenceViewer\n(Desktop OpenGL/ImGui)" as iview
-    component "WebViewer\n(HTTP/WS + 3D WebGL +\nLaunch/Rosbag/SysMon)" as wview
+  rectangle "Viewer (Optional / Standalone)" {
+    component "WebViewer\n(HTTP/WS + 3D WebGL +\nLaunch/Rosbag/Maps/Diag)" as wview
   }
 }
 
@@ -69,28 +68,23 @@ in_imu ..> pgo : if use_imu=true
 lio --> lc : scan_matcher/keyframe_odom\nscan_matcher/out_points
 lio --> pgo : scan_matcher/keyframe_odom
 lio --> mb : scan_matcher/keyframe_odom\nscan_matcher/out_points
-lio --> iview : out_points, local_map
 lio --> wview : out_points, local_map
 lio --> tf_ob
 
 sm ..> lc : keyframe_odom, out_points
 sm ..> pgo : keyframe_odom
 sm ..> mb : keyframe_odom, out_points
-sm ..> iview : out_points, local_map
 sm ..> wview : out_points, local_map
 sm ..> tf_ob
 
 lc --> pgo : loop_closure/constraint
 pgo --> mb : optimized_path
-pgo --> iview : optimized_path
 pgo --> wview : optimized_path
 pgo --> tf_mo
 
-mb --> iview : map_builder/global_map\nmap (OccupancyGrid)
 mb --> wview : map_builder/global_map\nmap (OccupancyGrid)
 mb --> disk_map : save_map (Trigger)
 
-iview ..> mb : save_map service
 wview ..> mb : save_map service
 wview <--> browser : HTTP + WebSocket (0.0.0.0:8080)
 wview --> disk_bag : ros2 bag record
@@ -113,7 +107,7 @@ participant "Frontend\n(LioOdometry / ScanMatcher)" as FE
 participant "LoopClosure" as LC
 participant "PoseGraphOptimizer\n(iSAM2)" as PGO
 participant "MapBuilder" as MB
-participant "Viewer\n(Web / Iridescence)" as VIEW
+participant "WebViewer" as VIEW
 
 SENSOR -> FE : in_points / in_scan / imu
 FE -> VIEW : TF (odom -> base_link)\nscan_matcher/out_points
@@ -194,7 +188,7 @@ end
 | ループ閉じ込み | `LoopClosureCore` | `LoopClosure` | [`loop_closure_design.md`](loop_closure_design.md) |
 | ポーズグラフ最適化 | `PoseGraphCore` | `PoseGraphOptimizer` | [`pose_graph_optimizer_design.md`](pose_graph_optimizer_design.md) |
 | マップ生成・保存 | `MapBuilderCore` | `MapBuilder` | [`map_builder_design.md`](map_builder_design.md) |
-| 可視化（Iridescence / Web） | `WebViewerServer` / `SystemMonitor` | `IridescenceViewer` / `WebViewer` | [`viewer_design.md`](viewer_design.md) |
+| 可視化（Web） | `WebViewerServer` / `SystemMonitor` | `WebViewer` | [`06_viewer_design.md`](06_viewer_design.md) |
 
 ---
 
@@ -205,7 +199,7 @@ simple_slam/
 ├── simple_slam/
 │   ├── include/simple_slam/
 │   │   ├── core/          # ROS 非依存アルゴリズムコア (*_core.hpp)
-│   │   └── viewer/        # IridescenceViewer / WebViewer / HTTP+WS サーバ
+│   │   └── viewer/        # WebViewer / HTTP+WS サーバ / SystemMonitor
 │   ├── web/               # ブラウザ版 3D WebGL UI (index.html, style.css, app.js)
 │   ├── config/            # 2D_v1, 3D_v1, 3D, 3D_sim, web_viewer_param.yaml
 │   └── launch/            # 各種 Launch ファイル

@@ -78,11 +78,12 @@ def generate_launch_description():
                 parameters=[loop_closure_param],
                 extra_arguments=[{"use_intra_process_comms": True}],
             ),
-            #Iridescence Viewer
+            #Web Viewer
             ComposableNode(
                 package='simple_slam',
-                plugin='simple_slam::IridescenceViewer',
-                name='iridescence_viewer',
+                plugin='simple_slam::WebViewer',
+                name='web_viewer',
+                parameters=[os.path.join(pkg_share_dir, 'config', 'web_viewer_param.yaml')],
                 extra_arguments=[{"use_intra_process_comms": True}],
             ),
         ],

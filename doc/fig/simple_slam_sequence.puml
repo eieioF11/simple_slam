@@ -7,7 +7,7 @@ participant "Frontend\n(LioOdometry / ScanMatcher)" as FE
 participant "LoopClosure" as LC
 participant "PoseGraphOptimizer\n(iSAM2)" as PGO
 participant "MapBuilder" as MB
-participant "Viewer\n(Web / Iridescence)" as VIEW
+participant "WebViewer" as VIEW
 
 SENSOR -> FE : in_points / in_scan / imu
 FE -> VIEW : TF (odom -> base_link)\nscan_matcher/out_points

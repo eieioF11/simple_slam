@@ -20,12 +20,10 @@
 
   <depend>simple_slam</depend>
 
-  <depend>tbb</depend>
   <depend>pcl_conversions</depend>
   <depend>libpcl-all-dev</depend>
   <depend>small_gicp</depend>
 
-  <depend>common_utils</depend>
   <depend>extension_node</depend>
 
   <test_depend>ament_lint_auto</test_depend>

@@ -1,13 +1,12 @@
-# Viewer（WebViewer / IridescenceViewer）設計書
+# WebViewer 設計書
 
 ## 1. 概要
 
-`simple_slam` は、用途に応じて使い分けられる 2 種類の可視化コンポーネントを提供する。
+`simple_slam` は、ブラウザベースの可視化・運用管理コンポーネント `simple_slam::WebViewer` を提供する。
 
 | コンポーネント | 対象環境 | ファイル | 特徴 |
 | --- | --- | --- | --- |
-| `simple_slam::WebViewer` | PC / タブレット / スマホ（LAN 内ブラウザ） | `simple_slam/include/simple_slam/viewer/web_viewer_component.hpp`, `web_viewer_server.hpp`, `web_viewer_system.hpp`, `simple_slam/web/*` | Boost.Beast による HTTP + WebSocket サーバ内蔵、外部 CDN 不要の WebGL 3D 表示、SLAM 起動/停止・Rosbag 記録/削除・JSK 風リソース監視・PC シャットダウン対応 |
-| `simple_slam::IridescenceViewer` | デスクトップ Linux（OpenGL / GLFW） | `simple_slam/include/simple_slam/viewer/iridescence_viewer_component.hpp`, `imgui_spdlog_sink.hpp` | Iridescence（OpenGL + ImGui）によるローカル 3D 描画、ローカルマップ別ウィンドウ、2D グリッドテクスチャ、spdlog コンソール |
+| `simple_slam::WebViewer` | PC / タブレット / スマホ（LAN 内ブラウザ） | `simple_slam/include/simple_slam/viewer/web_viewer_component.hpp`, `web_viewer_server.hpp`, `web_viewer_system.hpp`, `simple_slam/web/*` | Boost.Beast による HTTP + WebSocket サーバ内蔵、外部 CDN 不要の WebGL 3D 表示、SLAM 起動/停止・Rosbag 記録/削除・保存済みマップ表示/削除・`/diagnostics` センサ監視・JSK 風リソース監視・PC シャットダウン対応 |
 
 ---
 
@@ -17,7 +16,7 @@ PlantUML ソース: [`fig/viewer_architecture.puml`](fig/viewer_architecture.pum
 
 ```plantuml
 @startuml viewer_architecture
-title Viewer (WebViewer & IridescenceViewer) - Architecture
+title WebViewer - Architecture
 skinparam componentStyle rectangle
 skinparam shadowing false
 left to right direction
@@ -29,6 +28,7 @@ package "ROS 2 Topics / TF / Services" {
   queue "optimized_path\n(Path)" as t_path
   queue "map\n(OccupancyGrid)" as t_grid
   queue "/rosout\n(Log)" as t_log
+  queue "/diagnostics\n(DiagnosticArray)" as t_diag
   queue "TF\nmap, odom, base_link" as t_tf
   queue "save_map\n(Trigger Service)" as s_save
 }
@@ -44,11 +44,7 @@ package "Browser Client (PC / Smartphone)" {
   component "Top Tab & Action Bar\n(3D / Local / Split /\n2D Grid / Logs / Rosbags)" as ui_tabs
   component "SlamScene3D\n(Zero-Dep WebGL 3D +\nTouch & Orbit Camera)" as ui_3d
   component "GridMap2D\n(Canvas Pan/Zoom)" as ui_2d
-  component "JSK PieChart Overlay &\nSystem Monitor / Rosbag Mgr" as ui_sys
-}
-
-package "IridescenceViewer (Desktop Alternative)" {
-  component "IridescenceViewer\n(OpenGL + ImGui +\nImGuiSpdlogSink)" as iview
+  component "JSK PieChart Overlay &\nSystem / Rosbag / Map / Diag Mgr" as ui_sys
 }
 
 t_gmap --> wv_ros
@@ -57,26 +53,18 @@ t_cur --> wv_ros
 t_path --> wv_ros
 t_grid --> wv_ros
 t_log --> wv_ros
+t_diag --> wv_ros
 t_tf --> wv_ros
 wv_ros ..> s_save : Trigger
 
-wv_ros --> wv_srv : Binary Frames (0x01..0x05)\n+ JSON (pose, log, system_state)
+wv_ros --> wv_srv : Binary Frames (0x01..0x05)\n+ JSON (pose, log, diag, system_state)
 wv_srv <--> wv_proc : slam_start/stop\nrosbag_start/stop
-wv_srv <--> wv_sys : metrics, rosbag_list/delete\nsystem_shutdown
+wv_srv <--> wv_sys : metrics, rosbag/map list & delete\nsystem_shutdown
 
 wv_srv <--> ui_tabs : HTTP (web/*)\n+ WebSocket (/ws)
 ui_tabs --> ui_3d
 ui_tabs --> ui_2d
 ui_tabs --> ui_sys
-
-t_gmap ..> iview
-t_lmap ..> iview
-t_cur ..> iview
-t_path ..> iview
-t_grid ..> iview
-t_log ..> iview
-t_tf ..> iview
-iview ..> s_save
 @enduml
 ```
 

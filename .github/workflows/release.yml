@@ -40,19 +40,11 @@ jobs:
           apt_repos: |
             deb https://koide3.github.io/ppa/${{ matrix.distro.ubuntu }} ./ | https://koide3.github.io/ppa/${{ matrix.distro.ubuntu }}/KEY.gpg
           extra_apt_packages: >-
-            libiridescence-dev
             libgtsam-notbb-dev
             libmetis-dev
             libboost-all-dev
             libeigen3-dev
             libomp-dev
-            libspdlog-dev
-            libfmt-dev
-            libglm-dev
-            libglfw3-dev
-            libpng-dev
-            libjpeg-dev
-            libtbb-dev
             libpcl-dev
           skip_tests: true
 

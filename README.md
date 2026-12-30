@@ -18,8 +18,7 @@ Both implementations are organized as composable ROS 2 components. The launch fi
 - Local and global point-cloud map generation
 - Loop-constraint detection and pose graph optimization
 - TF broadcasting for `odom` and `base_link`
-- Iridescence-based 3D visualization
-- Browser-based 3D Web Viewer (accessible from PC/mobile on the same LAN, with SLAM launch control, rosbag recording/management, system resource gauges, and host shutdown)
+- Browser-based 3D/2D Web Viewer (accessible from PC/tablet/mobile on the same LAN, with SLAM launch control, rosbag recording/management, saved 3D/2D map preview & deletion, YAML parameter editor, `/diagnostics` sensor monitoring, system resource gauges, and host shutdown)
 - Composable nodes for intra-process communication
 
 ## Package Structure
@@ -36,7 +35,7 @@ simple_slam/
 └── docker/                  # Docker Compose configuration
 ```
 
-The workspace also requires the `common_utils` and `extension_node` packages from [ros2_common_tools](https://github.com/eieioF11/ros2_common_tools).
+The workspace also requires the `extension_node` package from [ros2_common_tools](https://github.com/eieioF11/ros2_common_tools).
 
 ## ROS 2 and System Dependencies
 
@@ -44,34 +43,30 @@ The package uses the following ROS 2 dependencies:
 
 - `rclcpp`
 - `rclcpp_components`
+- `ament_index_cpp`
 - `std_msgs`
 - `sensor_msgs`
 - `nav_msgs`
+- `diagnostic_msgs`
 - `std_srvs`
 - `tf2_ros`
 - `tf2`
+- `tf2_eigen`
 - `tf2_geometry_msgs`
-- `laser_geometry`
+- `laser_geometry` (v1 2D only)
 - `pcl_conversions`
 
-It also depends on PCL, TBB, OpenMP, Eigen, Iridescence, spdlog, and the bundled `small_gicp` submodule. GTSAM is required only by the v2 `lio_odometry` implementation.
+It also depends on Boost, PCL, OpenMP, Eigen, GTSAM, and the bundled `small_gicp` submodule. No OpenGL / GLFW / Iridescence / spdlog / TBB dependencies are required.
 
 ### Ubuntu packages
-
-Add the third-party package repository:
-
-```bash
-curl -s https://koide3.github.io/ppa/setup_ppa.sh | sudo bash
-```
 
 Install the system packages:
 
 ```bash
 sudo apt update
 sudo apt install -y \
-  build-essential cmake libomp-dev libspdlog-dev libfmt-dev \
-  libglm-dev libglfw3-dev libpng-dev libjpeg-dev libboost-all-dev \
-  libpcl-dev libtbb-dev libeigen3-dev libiridescence-dev
+  build-essential cmake libomp-dev libboost-all-dev \
+  libpcl-dev libeigen3-dev
 ```
 
 ### GTSAM
@@ -200,7 +195,7 @@ ros2 launch simple_slam simple_slam_web.launch.py web_port:=8080
 
 Open `http://<host-ip>:8080` from a browser on any PC, tablet, or smartphone on the same network. If a firewall is enabled, allow the port (e.g., `sudo ufw allow 8080/tcp`).
 
-Parameters can be configured in `simple_slam/config/web_viewer_param.yaml` (such as `host`, `port`, `launch_dir`, `default_rosbag_dir`, and `shutdown_command`).
+Parameters can be configured in `simple_slam/config/web_viewer_param.yaml` (such as `host`, `port`, `launch_dir`, `default_rosbag_dir`, `default_map_dir`, and `shutdown_command`).
 
 #### Host Shutdown Permission (Polkit)
 
