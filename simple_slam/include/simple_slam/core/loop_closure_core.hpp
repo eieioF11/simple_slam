@@ -73,10 +73,15 @@ namespace simple_slam {
 
   class LoopClosureCore {
   public:
+    /**
+     * @brief Construct the loop closure detector with the given configuration
+     * @param config Loop closure detection and verification parameters
+     */
     explicit LoopClosureCore(const loop_closure_config_t& config = loop_closure_config_t()) : cfg_(config) {}
 
     /**
-     * @brief Update stored keyframe poses with latest optimized trajectory from PoseGraphOptimizer.
+     * @brief Update stored keyframe poses with the latest optimized trajectory from PoseGraphOptimizer
+     * @param optimized_poses List of (keyframe ID, optimized world pose) pairs
      */
     void updateOptimizedPoses(const std::vector<std::pair<int, Eigen::Matrix4d>>& optimized_poses) {
       if (optimized_poses.empty()) return;
@@ -97,6 +102,13 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Register a new keyframe and search for geometric loop closures against past keyframes
+     * @param kf_id Unique identifier of the incoming keyframe
+     * @param pose Raw odometry pose of the keyframe in the world frame
+     * @param cloud World-frame point cloud associated with the keyframe
+     * @return Loop closure detection result containing status, matched IDs, scores, and relative transform
+     */
     loop_closure_result_t addKeyframeAndDetect(int kf_id,
                                                const Eigen::Matrix4d& pose,
                                                const pcl::PointCloud<pcl::PointXYZ>::Ptr& cloud) {
@@ -169,6 +181,11 @@ namespace simple_slam {
     int last_matched_current_id_ = -1;
     int last_attempt_current_id_ = -1;
 
+    /**
+     * @brief Downsample an input point cloud using a voxel grid filter
+     * @param in Input point cloud to downsample
+     * @return Shared pointer to the downsampled point cloud
+     */
     pcl::PointCloud<pcl::PointXYZ>::Ptr downsampleCloud(const pcl::PointCloud<pcl::PointXYZ>::Ptr& in) const {
       pcl::PointCloud<pcl::PointXYZ>::Ptr out(new pcl::PointCloud<pcl::PointXYZ>);
       if (!in || in->empty()) return out;
@@ -180,6 +197,12 @@ namespace simple_slam {
       return out;
     }
 
+    /**
+     * @brief Verify a candidate loop closure via submap construction, GICP registration, and inlier validation
+     * @param target_id Keyframe ID of the historical loop closure candidate
+     * @param cur_idx Vector index of the current keyframe in keyframes_
+     * @return Loop closure verification result with status, inlier metrics, and estimated relative pose
+     */
     loop_closure_result_t verifyLoopClosureLocked(int target_id, size_t cur_idx) {
       loop_closure_result_t result;
       const auto& current_kf = keyframes_[cur_idx];

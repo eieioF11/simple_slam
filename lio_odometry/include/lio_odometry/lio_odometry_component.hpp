@@ -24,7 +24,17 @@ namespace simple_slam {
 
   class LioOdometry : public ext_rclcpp::ExtensionNode {
   public:
+    /**
+     * @brief Construct LioOdometry node with ROS 2 node options
+     * @param options ROS 2 node configuration options
+     */
     LioOdometry(const rclcpp::NodeOptions& options) : LioOdometry("", options) {}
+
+    /**
+     * @brief Construct LioOdometry node, load parameters, and initialize publishers, subscribers, and timers
+     * @param name_space Namespace for the ROS 2 node
+     * @param options ROS 2 node configuration options
+     */
     LioOdometry(const std::string& name_space = "", const rclcpp::NodeOptions& options = rclcpp::NodeOptions())
         : ext_rclcpp::ExtensionNode("lio_odometry", name_space, options) {
       odom_frame_id_     = param<std::string>("lio.odom_frame_id", "odom");
@@ -175,12 +185,26 @@ namespace simple_slam {
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr keyframe_odom_pub_;
     rclcpp::TimerBase::SharedPtr timer_;
 
+    /**
+     * @brief Convert a ROS 2 time stamp message to seconds
+     * @param stamp ROS 2 time stamp
+     * @return Time value in seconds
+     */
     static double toSec(const builtin_interfaces::msg::Time& stamp) {
       return static_cast<double>(stamp.sec) + static_cast<double>(stamp.nanosec) * 1e-9;
     }
 
+    /**
+     * @brief Convert a timestamp in seconds to an rclcpp::Time object
+     * @param sec Time value in seconds
+     * @return Corresponding rclcpp::Time instance
+     */
     static rclcpp::Time fromSec(double sec) { return rclcpp::Time(static_cast<int64_t>(sec * 1e9)); }
 
+    /**
+     * @brief Handle incoming IMU messages and feed them into the LIO core
+     * @param msg Incoming IMU sensor message
+     */
     void imuCallback(const sensor_msgs::msg::Imu::SharedPtr msg) {
       imu_data_t imu;
       imu.timestamp = toSec(msg->header.stamp);
@@ -197,6 +221,10 @@ namespace simple_slam {
       handleOutputs(core_->process());
     }
 
+    /**
+     * @brief Handle incoming LiDAR point cloud messages and trigger LIO processing
+     * @param msg Incoming PointCloud2 message
+     */
     void cloudCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
       double scan_duration = 0.0;
       auto raw_pts         = parsePointCloud(msg, scan_duration);
@@ -210,6 +238,10 @@ namespace simple_slam {
       handleOutputs(core_->process());
     }
 
+    /**
+     * @brief Log status diagnostics and publish all processed LIO outputs
+     * @param outputs Vector of LIO output results produced by the core
+     */
     void handleOutputs(const std::vector<lio_output_t>& outputs) {
       for (const auto& out : outputs) {
         if (!out.warning_msg.empty()) {
@@ -228,6 +260,12 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Parse a PointCloud2 message into range-filtered points with relative per-point timestamps
+     * @param msg Incoming PointCloud2 message
+     * @param scan_duration Output parameter populated with the computed scan duration in seconds
+     * @return Vector of parsed points with relative timestamps
+     */
     std::vector<point_with_time_t> parsePointCloud(const sensor_msgs::msg::PointCloud2::SharedPtr& msg, double& scan_duration) const {
       int x_off = -1, y_off = -1, z_off = -1, t_off = -1;
       uint8_t t_type = 0;
@@ -313,6 +351,11 @@ namespace simple_slam {
       return pts;
     }
 
+    /**
+     * @brief Broadcast odom-to-base TF and publish aligned cloud and keyframe odometry
+     * @param stamp Timestamp to attach to published messages and transforms
+     * @param out LIO output state and world-frame point cloud to publish
+     */
     void publishOutputs(const rclcpp::Time& stamp, const lio_output_t& out) {
       const gtsam::Pose3 base_pose = out.pose * T_lidar_base_;
       auto q                       = base_pose.rotation().toQuaternion();

@@ -32,6 +32,10 @@ namespace simple_slam {
 
   class MapBuilder : public ext_rclcpp::ExtensionNode {
   public:
+    /**
+     * @brief Construct MapBuilder node, load parameters, and initialize map publishers, subscribers, and services
+     * @param options ROS 2 node configuration options
+     */
     MapBuilder(const rclcpp::NodeOptions& options = rclcpp::NodeOptions()) : ext_rclcpp::ExtensionNode("map_builder", options) {
       RCLCPP_INFO(this->get_logger(), "Starting Map Builder Node...");
 
@@ -73,6 +77,11 @@ namespace simple_slam {
     rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr grid_map_pub_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_map_srv_;
 
+    /**
+     * @brief Convert a ROS geometry_msgs Pose into a 4x4 Eigen homogeneous transformation matrix
+     * @param p ROS pose message
+     * @return 4x4 homogeneous transformation matrix
+     */
     static Eigen::Matrix4d toEigenPose(const geometry_msgs::msg::Pose& p) {
       Eigen::Matrix4d pose   = Eigen::Matrix4d::Identity();
       pose.block<3, 3>(0, 0) = Eigen::Quaterniond(p.orientation.w, p.orientation.x, p.orientation.y, p.orientation.z).normalized().toRotationMatrix();
@@ -82,6 +91,11 @@ namespace simple_slam {
       return pose;
     }
 
+    /**
+     * @brief Service callback to save the global 3D point cloud and 2D occupancy grid maps to disk
+     * @param req Trigger service request (unused)
+     * @param res Trigger service response populated with save status and message
+     */
     void saveMapService(const std::shared_ptr<std_srvs::srv::Trigger::Request> req, std::shared_ptr<std_srvs::srv::Trigger::Response> res) {
       (void)req;
       map_save_result_t save_res = core_->saveMaps();
@@ -99,6 +113,11 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Store synchronized keyframe poses and point clouds in the map builder core
+     * @param odom_msg Keyframe odometry message
+     * @param cloud_msg Synchronized keyframe point cloud message
+     */
     void keyframeCallback(const nav_msgs::msg::Odometry::ConstSharedPtr& odom_msg, const sensor_msgs::msg::PointCloud2::ConstSharedPtr& cloud_msg) {
       int kf_id = -1;
       try {
@@ -119,6 +138,10 @@ namespace simple_slam {
       core_->addKeyframe(kf_id, pose, cloud);
     }
 
+    /**
+     * @brief Rebuild and publish global 3D point cloud and 2D occupancy grid maps from the optimized path
+     * @param path_msg Optimized trajectory path message
+     */
     void pathCallback(const nav_msgs::msg::Path::SharedPtr path_msg) {
       std::vector<std::pair<int, Eigen::Matrix4d>> optimized_poses;
       optimized_poses.reserve(path_msg->poses.size());

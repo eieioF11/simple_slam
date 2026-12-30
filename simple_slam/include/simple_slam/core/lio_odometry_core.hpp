@@ -151,6 +151,13 @@ namespace simple_slam {
    */
   class QuadraticPose3Factor : public gtsam::NoiseModelFactor1<gtsam::Pose3> {
   public:
+    /**
+     * @brief Construct a quadratic Pose3 factor from pre-aggregated LiDAR normal equations
+     * @param pose_key GTSAM key for the Pose3 variable
+     * @param T0 Linearization point pose
+     * @param H Aggregated 6x6 Hessian (information) matrix
+     * @param g Aggregated 6x1 gradient vector
+     */
     QuadraticPose3Factor(gtsam::Key pose_key, const gtsam::Pose3& T0, const Eigen::Matrix<double, 6, 6>& H,
                          const Eigen::Matrix<double, 6, 1>& g)
         : NoiseModelFactor1<gtsam::Pose3>(gtsam::noiseModel::Unit::Create(6), pose_key), T0_(T0) {
@@ -170,6 +177,12 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Evaluate the whitened quadratic error and optional Jacobian at the given pose
+     * @param pose Current Pose3 estimate to evaluate
+     * @param H Optional output pointer for the 6x6 Jacobian with respect to pose
+     * @return 6D whitened error vector
+     */
     gtsam::Vector evaluateError(const gtsam::Pose3& pose, gtsam::Matrix* H = nullptr) const override {
       gtsam::Pose3 T_rel = T0_.between(pose);
       gtsam::Matrix66 H_log;
@@ -188,10 +201,24 @@ namespace simple_slam {
 
   class PointToPlaneFactor : public gtsam::NoiseModelFactor1<gtsam::Pose3> {
   public:
+    /**
+     * @brief Construct a point-to-plane residual factor
+     * @param pose_key GTSAM key for the Pose3 variable
+     * @param source_point Source point in the body/LiDAR frame
+     * @param target_point Target point on the reference plane in the world frame
+     * @param normal Unit normal vector of the target plane in the world frame
+     * @param noise_model Noise model weighting the scalar plane distance residual
+     */
     PointToPlaneFactor(gtsam::Key pose_key, const gtsam::Point3& source_point, const gtsam::Point3& target_point, const gtsam::Vector3& normal,
                        const gtsam::SharedNoiseModel& noise_model)
         : NoiseModelFactor1<gtsam::Pose3>(noise_model, pose_key), p_(source_point), q_(target_point), n_(normal.normalized()) {}
 
+    /**
+     * @brief Evaluate the signed point-to-plane distance residual and optional Jacobian
+     * @param pose Current Pose3 estimate to evaluate
+     * @param H Optional output pointer for the 1x6 Jacobian with respect to pose
+     * @return 1D vector containing the signed point-to-plane distance error
+     */
     gtsam::Vector evaluateError(const gtsam::Pose3& pose, gtsam::Matrix* H = nullptr) const override {
       gtsam::Matrix36 H_pose;
       gtsam::Point3 p_world = pose.transformFrom(p_, H ? &H_pose : nullptr);
@@ -210,15 +237,38 @@ namespace simple_slam {
 
   class VGICPFactor : public gtsam::NoiseModelFactor1<gtsam::Pose3> {
   public:
+    /**
+     * @brief Construct a VGICP factor using a precomputed inverse Cholesky whitening matrix
+     * @param pose_key GTSAM key for the Pose3 variable
+     * @param source_point Source point in the body/LiDAR frame
+     * @param target_mean Target Gaussian voxel mean in the world frame
+     * @param L_inv Precomputed inverse lower-triangular Cholesky factor of the combined covariance
+     * @param noise_model Noise model weighting the 3D whitened residual
+     */
     VGICPFactor(gtsam::Key pose_key, const gtsam::Point3& source_point, const gtsam::Point3& target_mean, const Eigen::Matrix3d& L_inv,
                 const gtsam::SharedNoiseModel& noise_model)
         : NoiseModelFactor1<gtsam::Pose3>(noise_model, pose_key), p_(source_point), q_(target_mean), L_inv_(L_inv), use_precomputed_(true) {}
 
+    /**
+     * @brief Construct a VGICP factor computing distribution-to-distribution covariance on the fly
+     * @param pose_key GTSAM key for the Pose3 variable
+     * @param source_point Source point in the body/LiDAR frame
+     * @param source_cov 3x3 covariance matrix of the source point in the body frame
+     * @param target_mean Target Gaussian voxel mean in the world frame
+     * @param target_cov 3x3 covariance matrix of the target voxel in the world frame
+     * @param noise_model Noise model weighting the 3D whitened residual
+     */
     VGICPFactor(gtsam::Key pose_key, const gtsam::Point3& source_point, const Eigen::Matrix3d& source_cov, const gtsam::Point3& target_mean,
                 const Eigen::Matrix3d& target_cov, const gtsam::SharedNoiseModel& noise_model)
         : NoiseModelFactor1<gtsam::Pose3>(noise_model, pose_key), p_(source_point), cov_p_(source_cov), q_(target_mean), cov_q_(target_cov),
           use_precomputed_(false) {}
 
+    /**
+     * @brief Evaluate the whitened 3D VGICP distribution-to-distribution residual and optional Jacobian
+     * @param pose Current Pose3 estimate to evaluate
+     * @param H Optional output pointer for the 3x6 Jacobian with respect to pose
+     * @return 3D whitened residual vector
+     */
     gtsam::Vector evaluateError(const gtsam::Pose3& pose, gtsam::Matrix* H = nullptr) const override {
       gtsam::Matrix36 H_pose;
       gtsam::Point3 p_world = pose.transformFrom(p_, H ? &H_pose : nullptr);
@@ -258,6 +308,10 @@ namespace simple_slam {
 
   class LioCore {
   public:
+    /**
+     * @brief Construct the LiDAR-Inertial Odometry core with the given configuration
+     * @param config LIO configuration parameters for IMU preintegration, scan matching, and mapping
+     */
     explicit LioCore(const lio_config_t& config) : cfg_(config) {
       auto imu_params                     = gtsam::PreintegratedCombinedMeasurements::Params::MakeSharedU(cfg_.gravity_norm);
       imu_params->accelerometerCovariance = gtsam::I_3x3 * (cfg_.acc_noise * cfg_.acc_noise);
@@ -295,6 +349,10 @@ namespace simple_slam {
       eff_acc_scale_ = cfg_.imu_acc_scale;
     }
 
+    /**
+     * @brief Buffer an incoming IMU measurement after applying time offset and scale factors
+     * @param imu Raw IMU measurement containing timestamp, linear acceleration, angular velocity, and optional orientation
+     */
     void pushImu(const imu_data_t& imu) {
       std::lock_guard<std::mutex> lock(data_mtx_);
       imu_data_t scaled = imu;
@@ -307,6 +365,13 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Buffer an incoming LiDAR scan with per-point relative timestamps
+     * @param stamp Nominal scan timestamp in seconds
+     * @param start_time Timestamp of the earliest point in the scan in seconds
+     * @param end_time Timestamp of the latest point in the scan in seconds
+     * @param pts Rvalue vector of LiDAR points with relative timestamps
+     */
     void pushScan(double stamp, double start_time, double end_time, std::vector<point_with_time_t>&& pts) {
       if (pts.empty()) return;
       std::lock_guard<std::mutex> lock(data_mtx_);
@@ -316,6 +381,10 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Process all buffered LiDAR scans synchronized with available IMU data
+     * @return Vector of LIO odometry outputs produced for each processed scan
+     */
     std::vector<lio_output_t> process() {
       std::vector<lio_output_t> outputs;
       std::unique_lock<std::mutex> proc_lock(proc_mtx_, std::try_to_lock);
@@ -431,6 +500,10 @@ namespace simple_slam {
       return outputs;
     }
 
+    /**
+     * @brief Retrieve a thread-safe copy of the current local map point cloud
+     * @return Shared pointer to the local map point cloud in the world frame
+     */
     pcl::PointCloud<pcl::PointXYZ>::Ptr getLocalMap() {
       std::lock_guard<std::mutex> lock(map_mtx_);
       if (cfg_.factor_type == FactorType::VGICP) {
@@ -505,16 +578,31 @@ namespace simple_slam {
     pcl::KdTreeFLANN<pcl::PointXYZ>::Ptr kdtree_{new pcl::KdTreeFLANN<pcl::PointXYZ>()};
     std::shared_ptr<small_gicp::GaussianVoxelMap> voxelmap_;
 
+    /**
+     * @brief Compute the 3x3 skew-symmetric cross-product matrix of a 3D vector
+     * @param v Input 3D vector
+     * @return 3x3 skew-symmetric matrix [v]_x
+     */
     static Eigen::Matrix3d skew(const Eigen::Vector3d& v) {
       Eigen::Matrix3d m;
       m << 0.0, -v.z(), v.y(), v.z(), 0.0, -v.x(), -v.y(), v.x(), 0.0;
       return m;
     }
 
+    /**
+     * @brief Check whether all pose and velocity entries of a navigation state are finite
+     * @param state GTSAM navigation state to validate
+     * @return True if both pose matrix and velocity vector contain only finite values, false otherwise
+     */
     static bool isNavStateFinite(const gtsam::NavState& state) {
       return state.pose().matrix().allFinite() && state.v().allFinite();
     }
 
+    /**
+     * @brief Sanitize and clamp accelerometer and gyroscope biases within configured limits
+     * @param bias Candidate IMU constant bias estimate
+     * @return Clamped and finite IMU constant bias
+     */
     gtsam::imuBias::ConstantBias clampBias(const gtsam::imuBias::ConstantBias& bias) const {
       Eigen::Vector3d ba = bias.accelerometer();
       Eigen::Vector3d bg = bias.gyroscope();
@@ -529,6 +617,13 @@ namespace simple_slam {
       return gtsam::imuBias::ConstantBias(ba, bg);
     }
 
+    /**
+     * @brief Spherically interpolate an orientation from a timestamped quaternion sequence
+     * @param times Monotonically increasing timestamps corresponding to rots
+     * @param rots Sequence of orientation quaternions
+     * @param t Query timestamp at which to interpolate
+     * @return Interpolated orientation quaternion at time t
+     */
     static Eigen::Quaterniond slerpAt(const std::vector<double>& times, const std::vector<Eigen::Quaterniond>& rots, double t) {
       if (rots.empty()) return Eigen::Quaterniond::Identity();
       if (rots.size() == 1 || t <= times.front()) return rots.front();
@@ -542,6 +637,12 @@ namespace simple_slam {
       return rots[idx0].slerp(alpha, rots[idx1]);
     }
 
+    /**
+     * @brief Initialize gravity-aligned attitude, initial IMU biases, and local map from stationary IMU samples and the first scan
+     * @param scan First buffered LiDAR scan
+     * @param init_imus IMU measurements collected for initialization
+     * @return Initialization LIO output containing initial pose, cloud, and calibration diagnostics
+     */
     lio_output_t initialize(const buffered_scan_t& scan, const std::vector<imu_data_t>& init_imus) {
       Eigen::Vector3d mean_acc  = Eigen::Vector3d::Zero();
       Eigen::Vector3d mean_gyro = Eigen::Vector3d::Zero();
@@ -640,6 +741,14 @@ namespace simple_slam {
       return out;
     }
 
+    /**
+     * @brief Run IMU preintegration, scan deskewing, factor-graph optimization, and local map update for a single scan
+     * @param scan Buffered LiDAR scan to process
+     * @param imus_for_preint IMU measurements spanning the interval since the previous scan
+     * @param scan_imus IMU measurements bracketing the scan duration for motion deskewing
+     * @param next_imu_after_scan Optional pointer to the first IMU sample after scan.end_time for endpoint interpolation
+     * @return LIO odometry output for the processed scan
+     */
     lio_output_t processScan(const buffered_scan_t& scan, const std::vector<imu_data_t>& imus_for_preint, const std::vector<imu_data_t>& scan_imus,
                              const imu_data_t* next_imu_after_scan) {
       double prev_t             = last_scan_time_;
@@ -1184,6 +1293,11 @@ namespace simple_slam {
       return out;
     }
 
+    /**
+     * @brief Convert a PCL point cloud to a small_gicp PointCloud copying point coordinates only
+     * @param cloud Input PCL point cloud
+     * @return Shared pointer to the converted small_gicp point cloud without covariances
+     */
     std::shared_ptr<small_gicp::PointCloud> toSmallGicpPointsOnly(const pcl::PointCloud<pcl::PointXYZ>::Ptr& cloud) const {
       auto sg = std::make_shared<small_gicp::PointCloud>();
       sg->resize(cloud->size());
@@ -1194,6 +1308,13 @@ namespace simple_slam {
       return sg;
     }
 
+    /**
+     * @brief Estimate local point covariances in parallel for a specified subset of point indices
+     * @param sg Target small_gicp point cloud to populate with covariances
+     * @param kdtree Prebuilt KD-tree over the points in sg
+     * @param indices Point indices whose local covariances should be computed
+     * @param cov_ready Per-point flag array updated to 1 for each computed index
+     */
     void estimateCovariancesSubset(small_gicp::PointCloud& sg, const small_gicp::UnsafeKdTree<small_gicp::PointCloud>& kdtree,
                                    const std::vector<size_t>& indices, std::vector<uint8_t>& cov_ready) const {
 #pragma omp parallel for num_threads(cfg_.num_threads)
@@ -1204,6 +1325,12 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Estimate local point covariances in parallel for all points not yet marked ready
+     * @param sg Target small_gicp point cloud to populate with remaining covariances
+     * @param kdtree Prebuilt KD-tree over the points in sg
+     * @param cov_ready Per-point flag array indicating which points already have covariances
+     */
     void estimateRemainingCovariances(small_gicp::PointCloud& sg, const small_gicp::UnsafeKdTree<small_gicp::PointCloud>& kdtree,
                                       const std::vector<uint8_t>& cov_ready) const {
 #pragma omp parallel for num_threads(cfg_.num_threads)
@@ -1214,18 +1341,32 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Convert a PCL point cloud to a small_gicp PointCloud and estimate covariances for all points
+     * @param cloud Input PCL point cloud
+     * @return Shared pointer to the converted small_gicp point cloud with estimated covariances
+     */
     std::shared_ptr<small_gicp::PointCloud> toSmallGicpCloud(const pcl::PointCloud<pcl::PointXYZ>::Ptr& cloud) const {
       auto sg = toSmallGicpPointsOnly(cloud);
       small_gicp::estimate_covariances_omp(*sg, cfg_.vgicp_num_neighbors, cfg_.num_threads);
       return sg;
     }
 
+    /**
+     * @brief Insert a scan into the VGICP Gaussian voxel map at the given world pose
+     * @param scan_sg Source small_gicp point cloud with covariances in the body frame
+     * @param pose Estimated world pose of the scan
+     */
     void updateVoxelMap(const std::shared_ptr<small_gicp::PointCloud>& scan_sg, const gtsam::Pose3& pose) {
       std::lock_guard<std::mutex> lock(map_mtx_);
       Eigen::Isometry3d T(pose.matrix());
       voxelmap_->insert(*scan_sg, T);
     }
 
+    /**
+     * @brief Append a world-frame scan to the sliding-window local map and rebuild the KD-tree
+     * @param world_cloud Aligned scan point cloud in the world frame
+     */
     void updateLocalMap(const pcl::PointCloud<pcl::PointXYZ>::Ptr& world_cloud) {
       std::lock_guard<std::mutex> lock(map_mtx_);
       recent_keyframes_.push_back(world_cloud);
@@ -1248,6 +1389,15 @@ namespace simple_slam {
       kdtree_->setInputCloud(local_map_);
     }
 
+    /**
+     * @brief Deskew raw LiDAR points to the scan end time using IMU rotation and body velocity, then downsample
+     * @param raw_pts Raw scan points with relative timestamps
+     * @param scan_start_time Start timestamp of the scan in seconds
+     * @param scan_end_time End timestamp of the scan in seconds
+     * @param scan_imus IMU measurements spanning the scan duration
+     * @param v_end_body Average linear velocity expressed in the scan-end body frame
+     * @return Shared pointer to the deskewed and voxel-downsampled PCL point cloud
+     */
     pcl::PointCloud<pcl::PointXYZ>::Ptr deskewAndDownsample(const std::vector<point_with_time_t>& raw_pts, double scan_start_time,
                                                             double scan_end_time, const std::vector<imu_data_t>& scan_imus,
                                                             const Eigen::Vector3d& v_end_body) const {
@@ -1320,6 +1470,13 @@ namespace simple_slam {
       return downsampled;
     }
 
+    /**
+     * @brief Fit a local reference plane around the nearest neighbors of a world-frame query point
+     * @param p_world Query point in the world frame
+     * @param q_out Output centroid of the fitted local plane
+     * @param normal_out Output unit normal vector of the fitted local plane
+     * @return True if a valid planar neighborhood was found within thresholds, false otherwise
+     */
     bool findNearestPlane(const gtsam::Point3& p_world, gtsam::Point3& q_out, gtsam::Vector3& normal_out) const {
       constexpr int kNeighbors = 7;
       std::vector<int> idx(kNeighbors);

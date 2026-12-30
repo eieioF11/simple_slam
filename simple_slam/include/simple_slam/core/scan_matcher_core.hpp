@@ -73,17 +73,31 @@ namespace simple_slam {
 
   class ScanMatcherCore {
   public:
+    /**
+     * @brief Construct the scan matcher core and validate the configured registration algorithm
+     * @param config Scan matcher parameters for preprocessing, keyframing, and registration
+     */
     explicit ScanMatcherCore(const scan_matcher_config_t& config = scan_matcher_config_t()) : cfg_(config) {
       if (!isValidType(static_cast<int>(cfg_.type))) {
         throw std::runtime_error("Invalid scan matcher type");
       }
     }
 
+    /**
+     * @brief Check whether an integer corresponds to a supported ScanMatcherType value
+     * @param type Integer representation of a scan matcher type
+     * @return True if type matches a valid ScanMatcherType enumerator, false otherwise
+     */
     static bool isValidType(int type) {
       return type == static_cast<int>(ScanMatcherType::ICP) || type == static_cast<int>(ScanMatcherType::NDT) ||
              type == static_cast<int>(ScanMatcherType::GICP) || type == static_cast<int>(ScanMatcherType::SMALL_GICP);
     }
 
+    /**
+     * @brief Convert a ScanMatcherType enumerator to its human-readable string name
+     * @param type Scan matcher algorithm type
+     * @return Name string of the scan matcher type, or "UNKNOWN" if unrecognized
+     */
     static std::string typeToString(ScanMatcherType type) {
       static const std::unordered_map<ScanMatcherType, std::string> type_map = {
           {ScanMatcherType::ICP, "ICP"},
@@ -95,6 +109,12 @@ namespace simple_slam {
       return (it != type_map.end()) ? it->second : "UNKNOWN";
     }
 
+    /**
+     * @brief Filter, register, and integrate an incoming point cloud into the sliding-window local map
+     * @param input_cloud Incoming raw point cloud in the sensor frame
+     * @param is_2d_mode When true, extrude points in Z for registration and constrain motion to the 2D XY plane
+     * @return Scan matching result containing convergence status, fitness score, estimated pose, and aligned cloud
+     */
     scan_matcher_result_t processCloud(const pcl::PointCloud<pcl::PointXYZ>::Ptr& input_cloud, bool is_2d_mode = false) {
       scan_matcher_result_t result;
       if (!input_cloud || input_cloud->empty()) {
@@ -229,11 +249,19 @@ namespace simple_slam {
       return result;
     }
 
+    /**
+     * @brief Retrieve a thread-safe copy of the current local map point cloud
+     * @return Shared pointer to a copy of the local map point cloud
+     */
     pcl::PointCloud<pcl::PointXYZ>::Ptr getLocalMap() const {
       std::lock_guard<std::mutex> lock(mtx_);
       return pcl::PointCloud<pcl::PointXYZ>::Ptr(new pcl::PointCloud<pcl::PointXYZ>(*local_map_));
     }
 
+    /**
+     * @brief Retrieve the latest estimated sensor pose in a thread-safe manner
+     * @return Current 4x4 homogeneous pose transformation matrix
+     */
     Eigen::Matrix4d getCurrentPose() const {
       std::lock_guard<std::mutex> lock(mtx_);
       return current_pose_;
@@ -251,6 +279,13 @@ namespace simple_slam {
 
     pcl::PointCloud<pcl::PointXYZ>::Ptr local_map_{new pcl::PointCloud<pcl::PointXYZ>};
 
+    /**
+     * @brief Align a source point cloud to a target cloud using the configured registration backend
+     * @param target Reference target point cloud
+     * @param source Input source point cloud to align
+     * @param initial_guess Initial 4x4 homogeneous transform estimate from source to target
+     * @return Optional tuple of (fitness score, final 4x4 transform, aligned cloud) if converged, or std::nullopt on failure
+     */
     std::optional<std::tuple<double, Eigen::Matrix4d, pcl::PointCloud<pcl::PointXYZ>>>
     scanMatching(const pcl::PointCloud<pcl::PointXYZ>::ConstPtr& target, const pcl::PointCloud<pcl::PointXYZ>::ConstPtr& source,
                  const Eigen::Matrix4d& initial_guess) const {

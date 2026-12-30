@@ -79,6 +79,10 @@ namespace simple_slam {
 
   class PoseGraphCore {
   public:
+    /**
+     * @brief Construct the iSAM2 pose graph optimizer core with the given configuration
+     * @param config Pose graph optimization, noise model, and optional IMU configuration parameters
+     */
     explicit PoseGraphCore(const pose_graph_config_t& config) : cfg_(config) {
       gtsam::ISAM2Params parameters;
       parameters.relinearizeThreshold = cfg_.relinearize_threshold;
@@ -111,8 +115,16 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Check whether IMU factor integration is enabled in the pose graph
+     * @return True if IMU integration is enabled, false otherwise
+     */
     bool useImu() const { return cfg_.use_imu; }
 
+    /**
+     * @brief Buffer an incoming IMU measurement after applying configured scale factors
+     * @param imu Raw IMU measurement containing timestamp, acceleration, and angular velocity
+     */
     void pushImu(const pose_graph_imu_data_t& imu) {
       if (!cfg_.use_imu) return;
       std::lock_guard<std::mutex> lock(mtx_);
@@ -125,6 +137,15 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Add a new keyframe odometry factor (and optional IMU/attitude factors) and optimize the graph
+     * @param kf_id Unique identifier of the keyframe node
+     * @param timestamp Timestamp of the keyframe in seconds
+     * @param raw_pose Raw odometry pose of the keyframe
+     * @param is_odom_valid True if the incoming odometry estimate is valid, false to use a loose fallback noise model
+     * @param is_degenerate True if the scan match for this keyframe was geometrically degenerate
+     * @return Pose graph optimization result containing updated map-to-odom transform and optimized poses
+     */
     pose_graph_result_t addOdometry(int kf_id, double timestamp, const gtsam::Pose3& raw_pose, bool is_odom_valid, bool is_degenerate = false) {
       std::lock_guard<std::mutex> lock(mtx_);
       pose_graph_result_t result;
@@ -271,6 +292,15 @@ namespace simple_slam {
       return result;
     }
 
+    /**
+     * @brief Add a robust loop closure constraint between two existing keyframes and re-optimize the graph
+     * @param target_id Keyframe ID of the historical target node
+     * @param current_id Keyframe ID of the current node
+     * @param relative_pose Estimated relative transformation from target_id to current_id
+     * @param inlier_rmse Optional registration inlier RMSE in meters used for dynamic noise scaling
+     * @param inlier_ratio Optional registration inlier ratio in [0, 1] used for dynamic noise scaling
+     * @return Pose graph optimization result containing updated map-to-odom transform and optimized poses
+     */
     pose_graph_result_t addLoopClosure(int target_id, int current_id, const gtsam::Pose3& relative_pose, double inlier_rmse = -1.0,
                                        double inlier_ratio = -1.0) {
       std::lock_guard<std::mutex> lock(mtx_);
@@ -303,6 +333,10 @@ namespace simple_slam {
       return result;
     }
 
+    /**
+     * @brief Retrieve the latest map-to-odom correction transform in a thread-safe manner
+     * @return Current map-to-odom Pose3 transform
+     */
     gtsam::Pose3 getMapToOdom() const {
       std::lock_guard<std::mutex> lock(mtx_);
       return map_to_odom_transform_;
@@ -336,6 +370,13 @@ namespace simple_slam {
     gtsam::noiseModel::Isotropic::shared_ptr bias_rw_noise_;
     gtsam::noiseModel::Isotropic::shared_ptr zero_vel_noise_;
 
+    /**
+     * @brief Construct the odometry factor noise model based on validity, motion magnitude, and degeneracy
+     * @param relative_pose Relative motion between consecutive keyframes
+     * @param is_odom_valid Whether the odometry estimate is valid
+     * @param is_degenerate Whether the odometry scan match was degenerate
+     * @return Shared noise model for the odometry BetweenFactor
+     */
     gtsam::SharedNoiseModel makeOdomNoise(const gtsam::Pose3& relative_pose, bool is_odom_valid, bool is_degenerate) const {
       if (!is_odom_valid) {
         return invalid_odom_noise_;
@@ -353,6 +394,12 @@ namespace simple_slam {
       return gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector(6) << rot_s, rot_s, rot_s, xy_s, xy_s, z_s).finished());
     }
 
+    /**
+     * @brief Construct a robust loop closure noise model dynamically scaled by registration quality
+     * @param inlier_rmse Registration inlier RMSE in meters (<= 0 disables dynamic scaling)
+     * @param inlier_ratio Fraction of aligned points classified as inliers
+     * @return Shared robust noise model for the loop closure BetweenFactor
+     */
     gtsam::SharedNoiseModel makeLoopNoise(double inlier_rmse, double inlier_ratio) const {
       if (!cfg_.enable_dynamic_covariance || inlier_rmse <= 0.0) {
         return loop_noise_;
@@ -365,6 +412,11 @@ namespace simple_slam {
       return gtsam::noiseModel::Robust::Create(gtsam::noiseModel::mEstimator::DCS::Create(1.0), base);
     }
 
+    /**
+     * @brief Commit pending factors and values to iSAM2 and update the current estimate (caller must hold mtx_)
+     * @param extra_updates Number of additional iSAM2 refinement iterations to run after insertion
+     * @return True if iSAM2 update succeeded, false if an exception occurred
+     */
     bool updateIsam2Locked(int extra_updates) {
       try {
         isam2_->update(graph_, initial_estimate_);
@@ -382,6 +434,10 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Extract all optimized keyframe Pose3 estimates ordered by keyframe ID (caller must hold mtx_)
+     * @return Map from keyframe ID to optimized Pose3
+     */
     std::map<int, gtsam::Pose3> collectOptimizedPosesLocked() const {
       std::map<int, gtsam::Pose3> sorted_poses;
       for (const auto& key_value : current_estimate_) {

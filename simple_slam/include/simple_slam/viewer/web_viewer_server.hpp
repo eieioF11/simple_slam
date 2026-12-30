@@ -64,6 +64,11 @@ namespace simple_slam {
     size_t max_log_buffer = 500;
   };
 
+  /**
+   * @brief Escape special characters in a string for safe embedding in JSON
+   * @param input Raw input string
+   * @return JSON-escaped string
+   */
   inline std::string escapeJsonString(const std::string& input) {
     std::string out;
     out.reserve(input.size() + 16);
@@ -90,6 +95,12 @@ namespace simple_slam {
     return out;
   }
 
+  /**
+   * @brief Extract a string field value by key from a raw JSON object string
+   * @param json Raw JSON string
+   * @param key Name of the JSON field to extract
+   * @return Extracted string value, or an empty string if not found
+   */
   inline std::string extractJsonStringField(const std::string& json, const std::string& key) {
     const std::string pattern = "\"" + key + "\"";
     size_t key_pos            = json.find(pattern);
@@ -117,6 +128,13 @@ namespace simple_slam {
     return result;
   }
 
+  /**
+   * @brief Extract a boolean field value by key from a raw JSON object string
+   * @param json Raw JSON string
+   * @param key Name of the JSON field to extract
+   * @param default_val Fallback value returned if the key is absent or invalid
+   * @return Extracted boolean value or default_val
+   */
   inline bool extractJsonBoolField(const std::string& json, const std::string& key, bool default_val = false) {
     const std::string pattern = "\"" + key + "\"";
     size_t key_pos            = json.find(pattern);
@@ -130,6 +148,13 @@ namespace simple_slam {
     return default_val;
   }
 
+  /**
+   * @brief Extract an integer field value by key from a raw JSON object string
+   * @param json Raw JSON string
+   * @param key Name of the JSON field to extract
+   * @param default_val Fallback value returned if the key is absent or invalid
+   * @return Extracted integer value or default_val
+   */
   inline int extractJsonIntField(const std::string& json, const std::string& key, int default_val = 0) {
     const std::string pattern = "\"" + key + "\"";
     size_t key_pos            = json.find(pattern);
@@ -145,6 +170,12 @@ namespace simple_slam {
     return static_cast<int>(val);
   }
 
+  /**
+   * @brief Extract an array of string values by key from a raw JSON object string
+   * @param json Raw JSON string
+   * @param key Name of the JSON array field to extract
+   * @return Vector of extracted string elements
+   */
   inline std::vector<std::string> extractJsonStringArrayField(const std::string& json, const std::string& key) {
     std::vector<std::string> out;
     const std::string pattern = "\"" + key + "\"";
@@ -185,6 +216,13 @@ namespace simple_slam {
     return out;
   }
 
+  /**
+   * @brief Pack XYZ point cloud coordinates into a binary WebSocket frame with header metadata
+   * @param type Binary layer type identifier for the frame header
+   * @param xyz_data Pointer to tightly packed float XYZ triples
+   * @param point_count Number of 3D points in xyz_data
+   * @return Serialized binary frame byte buffer
+   */
   inline std::vector<uint8_t> packPointCloudFrame(WebBinaryType type, const float* xyz_data, uint32_t point_count) {
     const size_t payload_bytes = static_cast<size_t>(point_count) * 3 * sizeof(float);
     std::vector<uint8_t> buf(8 + payload_bytes, 0);
@@ -196,6 +234,18 @@ namespace simple_slam {
     return buf;
   }
 
+  /**
+   * @brief Pack a 2D occupancy grid map into a binary WebSocket frame with header metadata
+   * @param width Grid width in cells
+   * @param height Grid height in cells
+   * @param resolution Grid cell resolution in meters
+   * @param origin_x Grid origin X coordinate in meters
+   * @param origin_y Grid origin Y coordinate in meters
+   * @param origin_z Grid origin Z coordinate in meters
+   * @param data Pointer to occupancy cell data array
+   * @param data_size Size of the occupancy data array in bytes
+   * @return Serialized binary grid map frame byte buffer
+   */
   inline std::vector<uint8_t> packGridMapFrame(uint32_t width, uint32_t height, float resolution, float origin_x, float origin_y, float origin_z,
                                                const int8_t* data, size_t data_size) {
     std::vector<uint8_t> buf(28 + data_size, 0);
@@ -219,6 +269,11 @@ namespace simple_slam {
     std::vector<std::pair<std::string, std::string>> headers;
   };
 
+  /**
+   * @brief Decode a percent-encoded URL string
+   * @param input Percent-encoded URL string
+   * @return Decoded plain string
+   */
   inline std::string urlDecode(const std::string& input) {
     std::string out;
     out.reserve(input.size());
@@ -246,6 +301,12 @@ namespace simple_slam {
     return out;
   }
 
+  /**
+   * @brief Extract and URL-decode a query parameter value from a URL query string
+   * @param query Raw URL query string (without leading '?')
+   * @param key Query parameter name to look up
+   * @return Decoded parameter value, or an empty string if not found
+   */
   inline std::string extractUrlQueryParam(const std::string& query, const std::string& key) {
     size_t pos = 0;
     while (pos < query.size()) {
@@ -269,18 +330,44 @@ namespace simple_slam {
     using HttpGetHandler  = std::function<web_http_response_t(const std::string& query)>;
     using LogCallback     = std::function<void(const std::string& msg)>;
 
+    /**
+     * @brief Construct WebViewerServer with the given configuration
+     * @param config Server host, port, web root, and buffer settings
+     */
     explicit WebViewerServer(const web_server_config_t& config = web_server_config_t()) : cfg_(config) {}
 
+    /**
+     * @brief Stop the server and clean up network resources upon destruction
+     */
     ~WebViewerServer() { stop(); }
 
+    /**
+     * @brief Set the callback used for informational server log messages
+     * @param cb Callback receiving informational log strings
+     */
     void setInfoLogger(LogCallback cb) { info_logger_ = std::move(cb); }
+
+    /**
+     * @brief Set the callback used for warning and error server log messages
+     * @param cb Callback receiving warning log strings
+     */
     void setWarnLogger(LogCallback cb) { warn_logger_ = std::move(cb); }
 
+    /**
+     * @brief Register a custom HTTP GET handler for a specific URL path
+     * @param path URL path to handle (e.g., "/api/...")
+     * @param handler Callback invoked to produce the HTTP response
+     */
     void registerHttpGetHandler(const std::string& path, HttpGetHandler handler) {
       std::lock_guard<std::mutex> lock(state_mtx_);
       http_get_handlers_[path] = std::move(handler);
     }
 
+    /**
+     * @brief Register or update a UI action definition and its execution handler
+     * @param def Action metadata displayed in the web UI
+     * @param handler Callback invoked when a client triggers the action
+     */
     void registerAction(const web_action_def_t& def, ActionHandler handler) {
       std::lock_guard<std::mutex> lock(state_mtx_);
       auto it = std::find_if(action_defs_.begin(), action_defs_.end(), [&](const web_action_def_t& d) { return d.id == def.id; });
@@ -292,6 +379,10 @@ namespace simple_slam {
       action_handlers_[def.id] = std::move(handler);
     }
 
+    /**
+     * @brief Bind the TCP listener and start the background HTTP/WebSocket server thread
+     * @return True if the server started successfully or was already running, false on error
+     */
     bool start() {
       if (running_.exchange(true)) {
         return true;
@@ -331,6 +422,9 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Close active connections, stop the I/O context, and join the server thread
+     */
     void stop() {
       if (!running_.exchange(false)) {
         return;
@@ -353,6 +447,11 @@ namespace simple_slam {
       ioc_.reset();
     }
 
+    /**
+     * @brief Cache the latest binary visualization layer frame and broadcast it to all clients
+     * @param type Binary layer type identifier
+     * @param frame Serialized binary payload frame
+     */
     void updateBinaryLayer(WebBinaryType type, std::vector<uint8_t> frame) {
       auto shared_frame = std::make_shared<std::vector<uint8_t>>(std::move(frame));
       {
@@ -362,6 +461,10 @@ namespace simple_slam {
       broadcastBinary(shared_frame, static_cast<uint8_t>(type));
     }
 
+    /**
+     * @brief Cache the latest pose JSON payload and broadcast it to all connected clients
+     * @param pose_json JSON string describing the current robot pose
+     */
     void updatePoseJson(const std::string& pose_json) {
       auto shared_text = std::make_shared<std::string>(pose_json);
       {
@@ -371,6 +474,10 @@ namespace simple_slam {
       broadcastText(shared_text, 0xF0);
     }
 
+    /**
+     * @brief Cache the latest system state JSON payload and broadcast it to all connected clients
+     * @param sys_json JSON string describing the current system state
+     */
     void updateSystemStateJson(const std::string& sys_json) {
       auto shared_text = std::make_shared<std::string>(sys_json);
       {
@@ -380,6 +487,10 @@ namespace simple_slam {
       broadcastText(shared_text, 0xF1);
     }
 
+    /**
+     * @brief Cache the latest diagnostics JSON payload and broadcast it to all connected clients
+     * @param diag_json JSON string describing system diagnostics
+     */
     void updateDiagnosticsJson(const std::string& diag_json) {
       auto shared_text = std::make_shared<std::string>(diag_json);
       {
@@ -389,6 +500,10 @@ namespace simple_slam {
       broadcastText(shared_text, 0xF2);
     }
 
+    /**
+     * @brief Append a log entry to the ring buffer and broadcast it to all connected clients
+     * @param entry Log entry containing severity level, node name, and message
+     */
     void pushLog(const web_log_entry_t& entry) {
       {
         std::lock_guard<std::mutex> lock(state_mtx_);
@@ -402,6 +517,9 @@ namespace simple_slam {
       broadcastText(std::make_shared<std::string>(std::move(json)), 0);
     }
 
+    /**
+     * @brief Clear all cached visual layers, pose state, and log history, and notify clients to reset
+     */
     void clearVisualState() {
       {
         std::lock_guard<std::mutex> lock(state_mtx_);
@@ -412,8 +530,16 @@ namespace simple_slam {
       broadcastText(std::make_shared<std::string>("{\"type\":\"viewer_reset\"}"), 0);
     }
 
+    /**
+     * @brief Broadcast an arbitrary JSON text message to all connected WebSocket clients
+     * @param json JSON string to broadcast
+     */
     void broadcastJson(const std::string& json) { broadcastText(std::make_shared<std::string>(json), 0); }
 
+    /**
+     * @brief Return the current number of connected WebSocket clients
+     * @return Active WebSocket client count
+     */
     size_t clientCount() const { return client_count_.load(); }
 
   private:
@@ -426,18 +552,34 @@ namespace simple_slam {
 
     class WsSession : public std::enable_shared_from_this<WsSession> {
     public:
+      /**
+       * @brief Construct a WebSocket session from an upgraded TCP socket
+       * @param socket Connected TCP socket
+       * @param server Reference to the owning WebViewerServer
+       */
       WsSession(tcp::socket&& socket, WebViewerServer& server) : ws_(std::move(socket)), server_(server) {}
 
+      /**
+       * @brief Perform the asynchronous WebSocket handshake for an HTTP upgrade request
+       * @param req HTTP upgrade request received from the client
+       */
       void accept(http::request<http::string_body> req) {
         ws_.set_option(websocket::stream_base::timeout::suggested(beast::role_type::server));
         ws_.set_option(websocket::stream_base::decorator([](websocket::response_type& res) { res.set(http::field::server, "simple_slam-web-viewer"); }));
         ws_.async_accept(req, beast::bind_front_handler(&WsSession::onAccept, shared_from_this()));
       }
 
+      /**
+       * @brief Post an outbound message onto the session executor for asynchronous transmission
+       * @param msg Outbound binary or text message to enqueue
+       */
       void enqueue(OutboundMsg msg) {
         net::post(ws_.get_executor(), [self = shared_from_this(), m = std::move(msg)]() mutable { self->enqueueImpl(std::move(m)); });
       }
 
+      /**
+       * @brief Asynchronously close the underlying TCP stream of this WebSocket session
+       */
       void close() {
         net::post(ws_.get_executor(), [self = shared_from_this()]() { self->ws_.next_layer().close(); });
       }
@@ -449,6 +591,10 @@ namespace simple_slam {
       std::deque<OutboundMsg> write_queue_;
       bool writing_ = false;
 
+      /**
+       * @brief Completion handler for the WebSocket accept handshake
+       * @param ec Error code indicating handshake result
+       */
       void onAccept(beast::error_code ec) {
         if (ec) return;
         server_.addSession(shared_from_this());
@@ -456,10 +602,17 @@ namespace simple_slam {
         doRead();
       }
 
+      /**
+       * @brief Initiate an asynchronous read of the next incoming WebSocket frame
+       */
       void doRead() {
         ws_.async_read(read_buffer_, beast::bind_front_handler(&WsSession::onRead, shared_from_this()));
       }
 
+      /**
+       * @brief Completion handler for an asynchronous WebSocket read operation
+       * @param ec Error code indicating read result
+       */
       void onRead(beast::error_code ec, std::size_t /*bytes_transferred*/) {
         if (ec) {
           server_.removeSession(shared_from_this());
@@ -471,6 +624,10 @@ namespace simple_slam {
         doRead();
       }
 
+      /**
+       * @brief Enqueue an outbound message on the session strand, coalescing replaceable frames and bounding queue size
+       * @param msg Outbound message to enqueue
+       */
       void enqueueImpl(OutboundMsg msg) {
         // Coalesce replaceable messages (like repeated point clouds or poses) so slow clients stay real-time
         if (msg.coalesce_key != 0) {
@@ -496,6 +653,9 @@ namespace simple_slam {
         }
       }
 
+      /**
+       * @brief Start an asynchronous write for the message at the front of the write queue
+       */
       void doWrite() {
         if (write_queue_.empty()) {
           writing_ = false;
@@ -511,6 +671,10 @@ namespace simple_slam {
         }
       }
 
+      /**
+       * @brief Completion handler for an asynchronous WebSocket write operation
+       * @param ec Error code indicating write result
+       */
       void onWrite(beast::error_code ec, std::size_t /*bytes_transferred*/) {
         if (ec) {
           server_.removeSession(shared_from_this());
@@ -523,8 +687,16 @@ namespace simple_slam {
 
     class HttpSession : public std::enable_shared_from_this<HttpSession> {
     public:
+      /**
+       * @brief Construct an HTTP session from an accepted TCP socket
+       * @param socket Connected TCP socket
+       * @param server Reference to the owning WebViewerServer
+       */
       HttpSession(tcp::socket&& socket, WebViewerServer& server) : stream_(std::move(socket)), server_(server) {}
 
+      /**
+       * @brief Begin reading HTTP requests on this session
+       */
       void start() { doRead(); }
 
     private:
@@ -533,12 +705,19 @@ namespace simple_slam {
       beast::flat_buffer buffer_;
       http::request<http::string_body> req_;
 
+      /**
+       * @brief Initiate an asynchronous read of the next HTTP request
+       */
       void doRead() {
         req_ = {};
         stream_.expires_after(std::chrono::seconds(30));
         http::async_read(stream_, buffer_, req_, beast::bind_front_handler(&HttpSession::onRead, shared_from_this()));
       }
 
+      /**
+       * @brief Completion handler for an HTTP request read, upgrading to WebSocket or routing HTTP
+       * @param ec Error code indicating read result
+       */
       void onRead(beast::error_code ec, std::size_t /*bytes_transferred*/) {
         if (ec == http::error::end_of_stream || ec) {
           beast::error_code close_ec;
@@ -554,6 +733,11 @@ namespace simple_slam {
         handleHttpRequest();
       }
 
+      /**
+       * @brief Determine the HTTP Content-Type MIME string from a file path extension
+       * @param path File path whose extension is inspected
+       * @return Corresponding MIME type string
+       */
       static std::string mimeType(const std::string& path) {
         auto dot = path.rfind('.');
         if (dot == std::string::npos) return "application/octet-stream";
@@ -568,6 +752,9 @@ namespace simple_slam {
         return "application/octet-stream";
       }
 
+      /**
+       * @brief Route and fulfill an HTTP GET or HEAD request for health checks, custom APIs, or static assets
+       */
       void handleHttpRequest() {
         auto res = std::make_shared<http::response<http::string_body>>();
         res->version(req_.version());
@@ -660,6 +847,10 @@ namespace simple_slam {
         writeResponse(res);
       }
 
+      /**
+       * @brief Asynchronously send an HTTP response and either keep-alive or close the connection
+       * @param res Shared pointer to the prepared HTTP response message
+       */
       void writeResponse(std::shared_ptr<http::response<http::string_body>> res) {
         auto self = shared_from_this();
         http::async_write(stream_, *res, [self, res](beast::error_code ec, std::size_t /*bytes*/) {
@@ -695,12 +886,20 @@ namespace simple_slam {
     LogCallback info_logger_;
     LogCallback warn_logger_;
 
+    /**
+     * @brief Look up a registered custom HTTP GET handler for the given URL path
+     * @param path URL path to search
+     * @return Matching HttpGetHandler, or an empty function if none is registered
+     */
     HttpGetHandler findHttpGetHandler(const std::string& path) const {
       std::lock_guard<std::mutex> lock(state_mtx_);
       auto it = http_get_handlers_.find(path);
       return (it != http_get_handlers_.end()) ? it->second : HttpGetHandler{};
     }
 
+    /**
+     * @brief Asynchronously accept incoming TCP connections and spawn HTTP sessions
+     */
     void doAccept() {
       acceptor_->async_accept(net::make_strand(*ioc_), [this](beast::error_code ec, tcp::socket socket) {
         if (!ec && running_) {
@@ -712,6 +911,10 @@ namespace simple_slam {
       });
     }
 
+    /**
+     * @brief Register an active WebSocket session and update the connected client count
+     * @param session WebSocket session to add
+     */
     void addSession(std::shared_ptr<WsSession> session) {
       net::post(*ioc_, [this, s = std::move(session)]() {
         sessions_.insert(s);
@@ -719,6 +922,10 @@ namespace simple_slam {
       });
     }
 
+    /**
+     * @brief Unregister a disconnected WebSocket session and update the connected client count
+     * @param session WebSocket session to remove
+     */
     void removeSession(std::shared_ptr<WsSession> session) {
       net::post(*ioc_, [this, s = std::move(session)]() {
         sessions_.erase(s);
@@ -726,6 +933,11 @@ namespace simple_slam {
       });
     }
 
+    /**
+     * @brief Broadcast a binary message frame to all active WebSocket sessions
+     * @param data Shared pointer to binary frame payload bytes
+     * @param coalesce_key Non-zero key allowing newer frames to replace queued older ones
+     */
     void broadcastBinary(std::shared_ptr<std::vector<uint8_t>> data, uint8_t coalesce_key) {
       if (!running_ || !ioc_) return;
       net::post(*ioc_, [this, d = std::move(data), key = coalesce_key]() {
@@ -739,6 +951,11 @@ namespace simple_slam {
       });
     }
 
+    /**
+     * @brief Broadcast a text message payload to all active WebSocket sessions
+     * @param text Shared pointer to UTF-8 text payload
+     * @param coalesce_key Non-zero key allowing newer messages to replace queued older ones
+     */
     void broadcastText(std::shared_ptr<std::string> text, uint8_t coalesce_key) {
       if (!running_ || !ioc_) return;
       net::post(*ioc_, [this, t = std::move(text), key = coalesce_key]() {
@@ -752,6 +969,10 @@ namespace simple_slam {
       });
     }
 
+    /**
+     * @brief Send the full cached snapshot of actions, state, logs, pose, and binary layers to a new client
+     * @param session Newly connected WebSocket session
+     */
     void sendInitialSnapshot(std::shared_ptr<WsSession> session) {
       std::string actions_json;
       std::string logs_json;
@@ -835,6 +1056,11 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Parse an incoming JSON message from a WebSocket client and dispatch any action request
+     * @param session WebSocket session that sent the message
+     * @param raw_json Raw JSON text payload received from the client
+     */
     void handleClientMessage(std::shared_ptr<WsSession> session, const std::string& raw_json) {
       std::string type = extractJsonStringField(raw_json, "type");
       if (type != "action") return;

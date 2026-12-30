@@ -46,7 +46,16 @@ namespace simple_slam {
 
   class WebViewer : public ext_rclcpp::ExtensionNode {
   public:
+    /**
+     * @brief Construct a WebViewer component node with ROS 2 node options
+     * @param options ROS 2 node options
+     */
     WebViewer(const rclcpp::NodeOptions& options) : WebViewer("", options) {}
+    /**
+     * @brief Construct a WebViewer component node in the given namespace
+     * @param name_space ROS 2 namespace for the node
+     * @param options ROS 2 node options
+     */
     WebViewer(const std::string& name_space = "", const rclcpp::NodeOptions& options = rclcpp::NodeOptions())
         : ext_rclcpp::ExtensionNode("web_viewer", name_space, options) {
       RCLCPP_INFO(this->get_logger(), "Starting Web Viewer Component...");
@@ -177,6 +186,9 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Destroy the WebViewer component and stop the server and managed child processes
+     */
     ~WebViewer() {
       RCLCPP_INFO(this->get_logger(), "Shutting down Web Viewer Component...");
       shutting_down_ = true;
@@ -187,6 +199,13 @@ namespace simple_slam {
       slam_proc_.stop(5000);
     }
 
+    /**
+     * @brief Register a web UI action button that invokes a ROS 2 Trigger service
+     * @param id Unique action identifier
+     * @param label Display label for the action button
+     * @param service_name Name of the ROS 2 Trigger service to call
+     * @param style UI button style name
+     */
     void registerTriggerServiceAction(const std::string& id, const std::string& label, const std::string& service_name,
                                       const std::string& style = "default") {
       auto client          = this->create_client<std_srvs::srv::Trigger>(service_name);
@@ -304,6 +323,10 @@ namespace simple_slam {
     rclcpp::TimerBase::SharedPtr pose_timer_;
     rclcpp::TimerBase::SharedPtr system_timer_;
 
+    /**
+     * @brief Build the prioritized list of directories to search for ROS 2 launch files
+     * @return Ordered list of candidate launch directory paths
+     */
     std::vector<std::string> getLaunchSearchDirs() {
       std::vector<std::string> dirs;
       std::string custom;
@@ -333,6 +356,10 @@ namespace simple_slam {
       return dirs;
     }
 
+    /**
+     * @brief Build the prioritized list of directories to search for YAML configuration files
+     * @return Ordered list of candidate configuration directory paths
+     */
     std::vector<std::string> getConfigSearchDirs() {
       std::vector<std::string> dirs;
       std::string custom;
@@ -361,6 +388,11 @@ namespace simple_slam {
       return dirs;
     }
 
+    /**
+     * @brief Resolve a relative YAML config file path to its full filesystem path
+     * @param rel_file Relative path of the configuration file
+     * @return Full filesystem path if found, or an empty string otherwise
+     */
     std::string resolveConfigFilePath(const std::string& rel_file) {
       auto files = scanConfigFiles(getConfigSearchDirs());
       for (const auto& f : files) {
@@ -369,6 +401,9 @@ namespace simple_slam {
       return "";
     }
 
+    /**
+     * @brief Scan available YAML config files and broadcast the list to connected web clients
+     */
     void publishConfigList() {
       auto search_dirs = getConfigSearchDirs();
       auto files       = scanConfigFiles(search_dirs);
@@ -402,6 +437,12 @@ namespace simple_slam {
       server_->broadcastJson(ss.str());
     }
 
+    /**
+     * @brief Parse a YAML config file and broadcast its parameters and raw text to web clients
+     * @param rel_file Relative path of the configuration file to publish
+     * @param err_msg Output error message populated on failure
+     * @return True if the configuration file was found and broadcast, false otherwise
+     */
     bool publishConfigData(const std::string& rel_file, std::string& err_msg) {
       std::string full_path = resolveConfigFilePath(rel_file);
       if (full_path.empty()) {
@@ -427,6 +468,9 @@ namespace simple_slam {
       return true;
     }
 
+    /**
+     * @brief Register system control web actions for SLAM launch, rosbag, maps, configs, diagnostics, and shutdown
+     */
     void registerSystemActions() {
       // 1. SLAM Launch 起動
       server_->registerAction({"slam_start", "Start SLAM", "primary", "system"},
@@ -945,6 +989,9 @@ namespace simple_slam {
                               });
     }
 
+    /**
+     * @brief Register HTTP GET endpoints for downloading saved 3D point cloud and 2D occupancy grid maps
+     */
     void registerMapHttpEndpoints() {
       // GET /api/maps/cloud?dir=~/map&name=20261229_211032 -> binary point cloud frame (same layout as WebBinaryType::GLOBAL_MAP)
       server_->registerHttpGetHandler("/api/maps/cloud", [this](const std::string& query) -> web_http_response_t {
@@ -1044,6 +1091,9 @@ namespace simple_slam {
       });
     }
 
+    /**
+     * @brief Collect system metrics, process states, ROS topics, and peer viewers and publish the state snapshot
+     */
     void publishSystemState() {
       auto search_dirs  = getLaunchSearchDirs();
       auto launch_files = scanLaunchFiles(search_dirs);
@@ -1137,6 +1187,10 @@ namespace simple_slam {
       publishDiagnosticsSnapshot(false);
     }
 
+    /**
+     * @brief Handle incoming ROS 2 diagnostic array messages and update the cached diagnostics map
+     * @param msg Incoming DiagnosticArray message
+     */
     void diagnosticsCallback(const diagnostic_msgs::msg::DiagnosticArray::SharedPtr msg) {
       if (shutting_down_ || !server_ || !msg) return;
       auto now           = std::chrono::steady_clock::now();
@@ -1165,6 +1219,10 @@ namespace simple_slam {
       publishDiagnosticsSnapshot(level_changed);
     }
 
+    /**
+     * @brief Serialize and publish the current diagnostics snapshot to web clients
+     * @param force If true, bypass the minimum broadcast interval throttling
+     */
     void publishDiagnosticsSnapshot(bool force) {
       if (!server_) return;
       auto now = std::chrono::steady_clock::now();
@@ -1205,6 +1263,10 @@ namespace simple_slam {
       server_->updateDiagnosticsJson(ss.str());
     }
 
+    /**
+     * @brief Scan the rosbag directory and broadcast the list of rosbags and disk stats to web clients
+     * @param dir_override Optional directory path overriding the active rosbag directory
+     */
     void publishRosbagList(const std::string& dir_override = "") {
       std::string target_dir = dir_override;
       if (target_dir.empty()) {
@@ -1251,6 +1313,10 @@ namespace simple_slam {
       server_->broadcastJson(ss.str());
     }
 
+    /**
+     * @brief Scan the saved map directory and broadcast the list of maps and disk stats to web clients
+     * @param dir_override Optional directory path overriding the active map directory
+     */
     void publishMapList(const std::string& dir_override = "") {
       std::string target_dir = dir_override;
       if (target_dir.empty()) {
@@ -1296,6 +1362,10 @@ namespace simple_slam {
       server_->broadcastJson(ss.str());
     }
 
+    /**
+     * @brief Look up the latest transform from the odom frame to the map frame
+     * @return 4x4 homogeneous transform matrix from odom to map, or identity if unavailable
+     */
     Eigen::Matrix4f lookupMapToOdom() const {
       try {
         geometry_msgs::msg::TransformStamped t = tf_buffer_->lookupTransform(map_frame_id_, odom_frame_id_, tf2::TimePointZero);
@@ -1305,6 +1375,13 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Extract finite XYZ coordinates from a PointCloud2 message with optional downsampling and transformation
+     * @param msg Input PointCloud2 message
+     * @param max_points Maximum number of points to retain (0 for unlimited)
+     * @param transform Optional 4x4 transform matrix applied to each extracted point
+     * @return Flat vector of interleaved x, y, z float coordinates
+     */
     static std::vector<float> extractPoints(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg, size_t max_points,
                                             const Eigen::Matrix4f* transform = nullptr) {
       const size_t total = static_cast<size_t>(msg->width) * static_cast<size_t>(msg->height);
@@ -1343,6 +1420,10 @@ namespace simple_slam {
       return xyz;
     }
 
+    /**
+     * @brief Handle global map PointCloud2 updates and push them to the web viewer binary layer
+     * @param msg Incoming global map PointCloud2 message
+     */
     void globalMapCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
       auto xyz          = extractPoints(msg, max_global_points_, nullptr);
       uint32_t pt_count = static_cast<uint32_t>(xyz.size() / 3);
@@ -1351,6 +1432,10 @@ namespace simple_slam {
       server_->updateBinaryLayer(WebBinaryType::GLOBAL_MAP, std::move(frame));
     }
 
+    /**
+     * @brief Handle local map PointCloud2 updates, transform to map frame, and push to the web viewer
+     * @param msg Incoming local map PointCloud2 message
+     */
     void localMapCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
       if (server_->clientCount() == 0) return;
       Eigen::Matrix4f map_to_odom = lookupMapToOdom();
@@ -1361,6 +1446,10 @@ namespace simple_slam {
       server_->updateBinaryLayer(WebBinaryType::LOCAL_MAP, std::move(frame));
     }
 
+    /**
+     * @brief Handle rate-limited current scan PointCloud2 updates, transform to map frame, and push to the web viewer
+     * @param msg Incoming current scan PointCloud2 message
+     */
     void currentCloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
       if (server_->clientCount() == 0) return;
       auto now = std::chrono::steady_clock::now();
@@ -1378,6 +1467,10 @@ namespace simple_slam {
       server_->updateBinaryLayer(WebBinaryType::CURRENT_CLOUD, std::move(frame));
     }
 
+    /**
+     * @brief Handle optimized trajectory Path updates and push polyline points to the web viewer
+     * @param msg Incoming Path message
+     */
     void pathCallback(const nav_msgs::msg::Path::SharedPtr msg) {
       std::vector<float> xyz;
       xyz.reserve(msg->poses.size() * 3);
@@ -1392,6 +1485,10 @@ namespace simple_slam {
       server_->updateBinaryLayer(WebBinaryType::PATH, std::move(frame));
     }
 
+    /**
+     * @brief Handle 2D OccupancyGrid map updates and push the packed grid frame to the web viewer
+     * @param msg Incoming OccupancyGrid message
+     */
     void gridMapCallback(const nav_msgs::msg::OccupancyGrid::ConstSharedPtr msg) {
       const uint32_t w = msg->info.width;
       const uint32_t h = msg->info.height;
@@ -1403,6 +1500,10 @@ namespace simple_slam {
       server_->updateBinaryLayer(WebBinaryType::GRID_MAP, std::move(frame));
     }
 
+    /**
+     * @brief Forward ROS 2 /rosout log messages to the web viewer log stream
+     * @param msg Incoming ROS 2 Log message
+     */
     void rosoutCallback(const rcl_interfaces::msg::Log::SharedPtr msg) {
       web_log_entry_t entry;
       switch (msg->level) {
@@ -1418,6 +1519,11 @@ namespace simple_slam {
       server_->pushLog(entry);
     }
 
+    /**
+     * @brief Append a 4x4 column-major matrix as a JSON array of 16 floats
+     * @param ss Output string stream to append to
+     * @param m 4x4 matrix to serialize
+     */
     static void appendMat4Json(std::ostringstream& ss, const Eigen::Matrix4f& m) {
       ss << "[";
       // Eigen default storage is column-major, matching WebGL uniformMatrix4fv!
@@ -1429,6 +1535,9 @@ namespace simple_slam {
       ss << "]";
     }
 
+    /**
+     * @brief Look up current robot map and odometry poses via TF and publish pose and point count stats
+     */
     void publishPoseAndStats() {
       if (server_->clientCount() == 0) return;
       Eigen::Matrix4f map_to_odom = lookupMapToOdom();

@@ -34,6 +34,10 @@ namespace simple_slam {
 
   class LoopClosure : public ext_rclcpp::ExtensionNode {
   public:
+    /**
+     * @brief Construct LoopClosure node, load parameters, initialize subscriptions, and start the worker thread
+     * @param options ROS 2 node configuration options
+     */
     LoopClosure(const rclcpp::NodeOptions& options = rclcpp::NodeOptions()) : ext_rclcpp::ExtensionNode("loop_closure", options) {
       RCLCPP_INFO(this->get_logger(), "Starting Loop Closure Node...");
 
@@ -65,6 +69,9 @@ namespace simple_slam {
       worker_thread_ = std::thread(&LoopClosure::workerLoop, this);
     }
 
+    /**
+     * @brief Stop and join the background loop-closure worker thread upon destruction
+     */
     ~LoopClosure() override {
       {
         std::lock_guard<std::mutex> lock(queue_mtx_);
@@ -101,6 +108,11 @@ namespace simple_slam {
     bool stop_worker_ = false;
     std::thread worker_thread_;
 
+    /**
+     * @brief Convert a ROS geometry_msgs Pose into a 4x4 Eigen homogeneous transformation matrix
+     * @param p ROS pose message
+     * @return 4x4 homogeneous transformation matrix
+     */
     static Eigen::Matrix4d toEigenPose(const geometry_msgs::msg::Pose& p) {
       Eigen::Matrix4d pose   = Eigen::Matrix4d::Identity();
       pose.block<3, 3>(0, 0) = Eigen::Quaterniond(p.orientation.w, p.orientation.x, p.orientation.y, p.orientation.z).normalized().toRotationMatrix();
@@ -110,6 +122,10 @@ namespace simple_slam {
       return pose;
     }
 
+    /**
+     * @brief Update cached keyframe poses from the latest optimized trajectory path
+     * @param path_msg Optimized path message from the pose graph optimizer
+     */
     void pathCallback(const nav_msgs::msg::Path::SharedPtr path_msg) {
       std::vector<std::pair<int, Eigen::Matrix4d>> optimized_poses;
       optimized_poses.reserve(path_msg->poses.size());
@@ -125,6 +141,11 @@ namespace simple_slam {
       core_->updateOptimizedPoses(optimized_poses);
     }
 
+    /**
+     * @brief Enqueue synchronized keyframe odometry and point cloud pairs for background loop detection
+     * @param odom_msg Keyframe odometry message
+     * @param cloud_msg Synchronized keyframe point cloud message
+     */
     void syncCallback(const nav_msgs::msg::Odometry::ConstSharedPtr& odom_msg, const sensor_msgs::msg::PointCloud2::ConstSharedPtr& cloud_msg) {
       int kf_id = -1;
       try {
@@ -152,6 +173,9 @@ namespace simple_slam {
       queue_cv_.notify_one();
     }
 
+    /**
+     * @brief Background worker loop that consumes queued keyframes and runs loop closure detection
+     */
     void workerLoop() {
       while (true) {
         PendingKeyframe item;
@@ -184,6 +208,15 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Publish a detected loop closure relative pose constraint to the pose graph optimizer
+     * @param target_id Keyframe ID of the matched historical target frame
+     * @param current_id Keyframe ID of the current query frame
+     * @param relative_pose Estimated relative transformation from target to current keyframe
+     * @param inlier_rmse Registration inlier root-mean-square error
+     * @param inlier_ratio Fraction of correspondences classified as inliers
+     * @param stamp Timestamp of the current keyframe
+     */
     void publishLoopConstraint(int target_id, int current_id, const Eigen::Matrix4d& relative_pose, double inlier_rmse, double inlier_ratio,
                                const rclcpp::Time& stamp) {
       nav_msgs::msg::Odometry constraint_msg;

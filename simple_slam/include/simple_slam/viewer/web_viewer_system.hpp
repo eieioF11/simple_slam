@@ -29,6 +29,11 @@ namespace simple_slam {
     std::string path;
   };
 
+  /**
+   * @brief Expand a leading tilde and common workspace environment variables in a path
+   * @param path Input filesystem path string
+   * @return Path string with home and workspace variables expanded
+   */
   inline std::string expandHomePath(const std::string& path) {
     if (path.empty()) return path;
     std::string result = path;
@@ -60,6 +65,10 @@ namespace simple_slam {
     return result;
   }
 
+  /**
+   * @brief Format the current local time as a YYYYMMDD_HHMMSS timestamp string
+   * @return Formatted timestamp string
+   */
   inline std::string makeTimestampString() {
     auto now  = std::chrono::system_clock::now();
     auto t    = std::chrono::system_clock::to_time_t(now);
@@ -70,6 +79,11 @@ namespace simple_slam {
     return ss.str();
   }
 
+  /**
+   * @brief Strip disallowed characters from a rosbag filename prefix
+   * @param raw Raw user-provided prefix string
+   * @return Sanitized prefix containing only alphanumeric, underscore, and hyphen characters
+   */
   inline std::string sanitizeBagPrefix(const std::string& raw) {
     std::string out;
     out.reserve(raw.size());
@@ -81,6 +95,11 @@ namespace simple_slam {
     return out;
   }
 
+  /**
+   * @brief Check whether a filename has a supported ROS 2 launch file extension
+   * @param name Filename to check
+   * @return True if the filename ends with a ROS 2 launch extension, false otherwise
+   */
   inline bool isLaunchFilename(const std::string& name) {
     auto ends_with = [&](const std::string& suffix) {
       return name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
@@ -88,6 +107,11 @@ namespace simple_slam {
     return ends_with(".launch.py") || ends_with(".launch.xml") || ends_with(".launch.yaml") || ends_with(".launch.yml");
   }
 
+  /**
+   * @brief Scan candidate directories for ROS 2 launch files, following symlink-install sources
+   * @param search_dirs Ordered list of directories to scan
+   * @return Sorted list of unique launch files discovered
+   */
   inline std::vector<launch_file_info_t> scanLaunchFiles(const std::vector<std::string>& search_dirs) {
     namespace fs = std::filesystem;
     std::vector<fs::path> dirs_to_scan;
@@ -143,20 +167,45 @@ namespace simple_slam {
   public:
     using OutputCallback = std::function<void(const std::string& line)>;
 
+    /**
+     * @brief Default-construct an idle ManagedProcess instance
+     */
     ManagedProcess() = default;
+    /**
+     * @brief Destroy the ManagedProcess, stopping any running child and joining the output thread
+     */
     ~ManagedProcess() {
       stop(3000);
       joinOutputThread();
     }
 
+    /**
+     * @brief Deleted copy constructor
+     */
     ManagedProcess(const ManagedProcess&)            = delete;
+    /**
+     * @brief Deleted copy assignment operator
+     * @return Reference to this ManagedProcess (deleted)
+     */
     ManagedProcess& operator=(const ManagedProcess&) = delete;
 
+    /**
+     * @brief Register a callback invoked for each output line produced by the child process
+     * @param cb Callback function receiving output lines
+     */
     void setOutputCallback(OutputCallback cb) {
       std::lock_guard<std::mutex> lock(mtx_);
       output_cb_ = std::move(cb);
     }
 
+    /**
+     * @brief Fork and execute a child process in its own process group with captured stdout/stderr
+     * @param args Command and argument vector passed to execvp
+     * @param label Short display label identifying the started process
+     * @param detail Additional detail string associated with the process
+     * @param err_msg Output error message populated on failure
+     * @return True if the child process was started successfully, false otherwise
+     */
     bool start(const std::vector<std::string>& args, const std::string& label, const std::string& detail, std::string& err_msg) {
       joinOutputThread();
 
@@ -247,6 +296,11 @@ namespace simple_slam {
       return true;
     }
 
+    /**
+     * @brief Gracefully stop the running child process group via SIGINT, escalating to SIGTERM and SIGKILL
+     * @param grace_ms Milliseconds to wait after SIGINT before escalating to SIGTERM
+     * @return True if a running process was stopped, false if no process was running
+     */
     bool stop(int grace_ms = 5000) {
       pid_t target_pid = -1;
       {
@@ -281,12 +335,20 @@ namespace simple_slam {
       return true;
     }
 
+    /**
+     * @brief Check whether the managed child process is currently running
+     * @return True if the child process is active, false otherwise
+     */
     bool isRunning() {
       std::lock_guard<std::mutex> lock(mtx_);
       reapIfExitedLocked();
       return pid_ > 0;
     }
 
+    /**
+     * @brief Get the most recent output line captured from the child process
+     * @return Last captured output line
+     */
     std::string getLastOutput() const {
       std::lock_guard<std::mutex> lock(mtx_);
       return last_error_;
@@ -299,6 +361,10 @@ namespace simple_slam {
       int elapsed_sec = 0;
     };
 
+    /**
+     * @brief Retrieve a snapshot of the managed process status and uptime
+     * @return Current status_t snapshot
+     */
     status_t getStatus() {
       std::lock_guard<std::mutex> lock(mtx_);
       reapIfExitedLocked();
@@ -322,12 +388,19 @@ namespace simple_slam {
     OutputCallback output_cb_;
     std::thread output_thread_;
 
+    /**
+     * @brief Join the background output reader thread if joinable from another thread
+     */
     void joinOutputThread() {
       if (output_thread_.joinable() && output_thread_.get_id() != std::this_thread::get_id()) {
         output_thread_.join();
       }
     }
 
+    /**
+     * @brief Store a captured output line and forward it to the registered output callback
+     * @param line Single line of process output
+     */
     void handleOutputLine(const std::string& line) {
       OutputCallback cb;
       {
@@ -338,6 +411,9 @@ namespace simple_slam {
       if (cb) cb(line);
     }
 
+    /**
+     * @brief Non-blockingly reap the child process if it has exited (caller must hold mtx_)
+     */
     void reapIfExitedLocked() {
       if (pid_ <= 0) return;
       int status = 0;
@@ -349,6 +425,12 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Poll until a child process exits or the timeout elapses
+     * @param pid Process ID to wait on
+     * @param timeout_ms Maximum time to wait in milliseconds
+     * @return True if the process exited within the timeout, false otherwise
+     */
     static bool waitForExit(pid_t pid, int timeout_ms) {
       auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
       while (std::chrono::steady_clock::now() < deadline) {
@@ -362,6 +444,10 @@ namespace simple_slam {
       return false;
     }
 
+    /**
+     * @brief Clear tracked process state if the current PID matches the expected PID
+     * @param expected_pid Process ID whose state should be cleared
+     */
     void clearState(pid_t expected_pid) {
       std::lock_guard<std::mutex> lock(mtx_);
       if (pid_ == expected_pid) {
@@ -372,6 +458,12 @@ namespace simple_slam {
     }
   };
 
+  /**
+   * @brief Execute a shell command via popen and capture its combined stdout/stderr output
+   * @param cmd Shell command string to execute
+   * @param output Output string receiving captured command output
+   * @return Exit status code of the command, or -1 if popen failed
+   */
   inline int runCommandCapture(const std::string& cmd, std::string& output) {
     output.clear();
     std::string full_cmd = cmd + " 2>&1";
@@ -388,6 +480,12 @@ namespace simple_slam {
     return WIFEXITED(status) ? WEXITSTATUS(status) : status;
   }
 
+  /**
+   * @brief Execute a custom or fallback host system shutdown command
+   * @param custom_cmd Optional custom shutdown command; if empty, standard system commands are tried
+   * @param out_msg Output status or error message describing the result
+   * @return True if a shutdown command succeeded, false otherwise
+   */
   inline bool executeShutdownCommand(const std::string& custom_cmd, std::string& out_msg) {
     std::string cmd_out;
     if (!custom_cmd.empty()) {
@@ -444,6 +542,11 @@ namespace simple_slam {
 
   class SystemMonitor {
   public:
+    /**
+     * @brief Sample CPU, memory, temperature, load average, and disk usage metrics
+     * @param disk_path Filesystem path whose mount point is queried for disk statistics
+     * @return Populated system_metrics_t snapshot
+     */
     system_metrics_t sample(const std::string& disk_path = "~") {
       std::lock_guard<std::mutex> lock(mtx_);
       system_metrics_t m;
@@ -466,6 +569,12 @@ namespace simple_slam {
     cpu_times_t prev_total_cpu_;
     std::vector<cpu_times_t> prev_core_cpus_;
 
+    /**
+     * @brief Parse a single CPU statistics line from /proc/stat into idle and total ticks
+     * @param line Line read from /proc/stat
+     * @param out Output cpu_times_t struct receiving idle and total tick counts
+     * @return True if the line was parsed successfully, false otherwise
+     */
     static bool parseCpuLine(const std::string& line, cpu_times_t& out) {
       std::istringstream iss(line);
       std::string label;
@@ -477,6 +586,12 @@ namespace simple_slam {
       return true;
     }
 
+    /**
+     * @brief Compute CPU utilization percentage between two /proc/stat tick snapshots
+     * @param prev Previous CPU tick snapshot
+     * @param curr Current CPU tick snapshot
+     * @return CPU utilization percentage clamped to [0, 100]
+     */
     static double computeCpuPercent(const cpu_times_t& prev, const cpu_times_t& curr) {
       if (curr.total <= prev.total) return 0.0;
       uint64_t d_total = curr.total - prev.total;
@@ -485,6 +600,10 @@ namespace simple_slam {
       return std::clamp(100.0 * static_cast<double>(d_total - d_idle) / static_cast<double>(d_total), 0.0, 100.0);
     }
 
+    /**
+     * @brief Sample aggregate and per-core CPU utilization from /proc/stat (caller must hold mtx_)
+     * @param m Metrics struct to populate with CPU percentages
+     */
     void sampleCpuLocked(system_metrics_t& m) {
       std::ifstream ifs("/proc/stat");
       if (!ifs) return;
@@ -526,6 +645,10 @@ namespace simple_slam {
       has_prev_cpu_   = true;
     }
 
+    /**
+     * @brief Sample system memory usage from /proc/meminfo
+     * @param m Metrics struct to populate with memory statistics
+     */
     static void sampleMemory(system_metrics_t& m) {
       std::ifstream ifs("/proc/meminfo");
       if (!ifs) return;
@@ -561,6 +684,10 @@ namespace simple_slam {
       m.mem_percent    = std::clamp(100.0 * static_cast<double>(used_kb) / static_cast<double>(total_kb), 0.0, 100.0);
     }
 
+    /**
+     * @brief Sample CPU temperature in Celsius from /sys/class/thermal zones
+     * @param m Metrics struct to populate with temperature data
+     */
     static void sampleTemperature(system_metrics_t& m) {
       namespace fs = std::filesystem;
       std::error_code ec;
@@ -599,12 +726,21 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Sample 1-, 5-, and 15-minute system load averages from /proc/loadavg
+     * @param m Metrics struct to populate with load averages
+     */
     static void sampleLoadAvg(system_metrics_t& m) {
       std::ifstream ifs("/proc/loadavg");
       if (!ifs) return;
       ifs >> m.load_1m >> m.load_5m >> m.load_15m;
     }
 
+    /**
+     * @brief Sample available and total disk space for the filesystem containing disk_path
+     * @param m Metrics struct to populate with disk usage metrics
+     * @param disk_path Target directory path used to determine the filesystem
+     */
     static void sampleDisk(system_metrics_t& m, const std::string& disk_path) {
       namespace fs = std::filesystem;
       fs::path target(expandHomePath(disk_path.empty() ? "~" : disk_path));
@@ -640,6 +776,12 @@ namespace simple_slam {
     bool is_recording        = false;
   };
 
+  /**
+   * @brief Convert a filesystem file_time_type into a local timestamp string and Unix epoch seconds
+   * @param ftime Filesystem timestamp to convert
+   * @param out_epoch Output Unix epoch timestamp in seconds
+   * @return Formatted timestamp string ("YYYY-MM-DD HH:MM:SS")
+   */
   inline std::string formatFileTime(const std::filesystem::file_time_type& ftime, int64_t& out_epoch) {
     using namespace std::chrono;
     auto sctp = time_point_cast<system_clock::duration>(ftime - std::filesystem::file_time_type::clock::now() + system_clock::now());
@@ -652,6 +794,12 @@ namespace simple_slam {
     return ss.str();
   }
 
+  /**
+   * @brief Scan a directory for rosbag subdirectories and collect size, storage type, and timestamp info
+   * @param dir_raw Base directory path containing rosbags
+   * @param active_recording_path Optional path of the rosbag currently being recorded
+   * @return List of discovered rosbags sorted newest first
+   */
   inline std::vector<rosbag_entry_t> scanRosbags(const std::string& dir_raw, const std::string& active_recording_path = "") {
     namespace fs = std::filesystem;
     std::vector<rosbag_entry_t> out;
@@ -714,6 +862,15 @@ namespace simple_slam {
     return out;
   }
 
+  /**
+   * @brief Safely delete a rosbag subdirectory after verifying containment and recording status
+   * @param base_dir_raw Base directory containing rosbags
+   * @param bag_name Name of the rosbag subdirectory to delete
+   * @param active_recording_path Path of any actively recording rosbag to protect from deletion
+   * @param freed_bytes Output total number of regular file bytes freed
+   * @param err_msg Output error message populated on failure
+   * @return True if the rosbag directory was deleted, false otherwise
+   */
   inline bool deleteRosbagDirectory(const std::string& base_dir_raw, const std::string& bag_name, const std::string& active_recording_path,
                                     uint64_t& freed_bytes, std::string& err_msg) {
     namespace fs = std::filesystem;
@@ -788,6 +945,11 @@ namespace simple_slam {
     std::string comment;
   };
 
+  /**
+   * @brief Check whether a filename has a .yaml or .yml extension (case-insensitive)
+   * @param name Filename to check
+   * @return True if the filename is a YAML file, false otherwise
+   */
   inline bool isYamlFilename(const std::string& name) {
     std::string lower = name;
     for (char& c : lower) {
@@ -799,6 +961,11 @@ namespace simple_slam {
     return ends_with(".yaml") || ends_with(".yml");
   }
 
+  /**
+   * @brief Return a copy of a string with leading and trailing ASCII whitespace removed
+   * @param s Input string to trim
+   * @return Trimmed string copy
+   */
   inline std::string trimCopy(const std::string& s) {
     size_t b = 0;
     while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
@@ -807,6 +974,11 @@ namespace simple_slam {
     return s.substr(b, e - b);
   }
 
+  /**
+   * @brief Recursively scan candidate directories for YAML config files, resolving symlink-install roots
+   * @param search_dirs Ordered list of directories to scan
+   * @return Sorted list of unique discovered YAML config files
+   */
   inline std::vector<config_file_info_t> scanConfigFiles(const std::vector<std::string>& search_dirs) {
     namespace fs         = std::filesystem;
     const auto iter_opts = fs::directory_options::skip_permission_denied | fs::directory_options::follow_directory_symlink;
@@ -909,6 +1081,12 @@ namespace simple_slam {
     return results;
   }
 
+  /**
+   * @brief Infer the scalar/collection value type of a YAML token
+   * @param raw Raw YAML value token
+   * @param was_quoted Whether the token was explicitly quoted in the YAML file
+   * @return Inferred type name ("bool", "int", "float", "array", or "string")
+   */
   inline std::string inferYamlValueType(const std::string& raw, bool was_quoted) {
     if (was_quoted) return "string";
     if (raw == "true" || raw == "false" || raw == "True" || raw == "False") return "bool";
@@ -925,6 +1103,12 @@ namespace simple_slam {
     return "string";
   }
 
+  /**
+   * @brief Split the right-hand side of a YAML key-value line into its value token and inline comment
+   * @param rhs Substring following the colon on a YAML line
+   * @param out_val Output trimmed value token
+   * @param out_comment Output trimmed inline comment text without the leading '#'
+   */
   inline void splitYamlValueAndComment(const std::string& rhs, std::string& out_val, std::string& out_comment) {
     out_val.clear();
     out_comment.clear();
@@ -959,6 +1143,12 @@ namespace simple_slam {
     }
   }
 
+  /**
+   * @brief Parse scalar and inline-array parameters from a ROS 2 YAML configuration file
+   * @param file_path Full path to the YAML file
+   * @param raw_content_out Output string receiving the normalized raw text of the file
+   * @return Vector of parsed YAML parameter entries with line indices and metadata
+   */
   inline std::vector<yaml_param_item_t> parseYamlParameters(const std::string& file_path, std::string& raw_content_out) {
     std::vector<yaml_param_item_t> items;
     raw_content_out.clear();
@@ -1055,6 +1245,14 @@ namespace simple_slam {
     return items;
   }
 
+  /**
+   * @brief Update parameter values in a YAML file in place while preserving indentation, quotes, and comments
+   * @param file_path Full path to the YAML file to update
+   * @param updates List of (parameter_key, new_value) pairs to apply
+   * @param updated_count Output count of lines actually modified
+   * @param err_msg Output error message populated on failure
+   * @return True if the file was successfully updated and written, false otherwise
+   */
   inline bool updateYamlParametersInPlace(const std::string& file_path,
                                           const std::vector<std::pair<std::string, std::string>>& updates,
                                           size_t& updated_count, std::string& err_msg) {
@@ -1158,6 +1356,11 @@ namespace simple_slam {
     std::vector<int8_t> data;
   };
 
+  /**
+   * @brief Convert ASCII uppercase letters in a string to lowercase
+   * @param s Input string
+   * @return Lowercase copy of the input string
+   */
   inline std::string toLowerAscii(std::string s) {
     for (char& c : s) {
       if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
@@ -1165,6 +1368,19 @@ namespace simple_slam {
     return s;
   }
 
+  /**
+   * @brief Parse standard ROS 2D map metadata fields from a map YAML file
+   * @param yaml_path Path to the map YAML metadata file
+   * @param out_image Output image filename field
+   * @param out_resolution Output map resolution in meters per pixel
+   * @param out_ox Output origin X coordinate
+   * @param out_oy Output origin Y coordinate
+   * @param out_oz Output origin Z/yaw coordinate
+   * @param out_negate Output negate flag
+   * @param out_occ_thresh Output occupied probability threshold
+   * @param out_free_thresh Output free probability threshold
+   * @return True if the YAML file was opened and parsed, false otherwise
+   */
   inline bool parseMapYamlSimple(const std::string& yaml_path, std::string& out_image, double& out_resolution, double& out_ox, double& out_oy,
                                  double& out_oz, int& out_negate, double& out_occ_thresh, double& out_free_thresh) {
     std::ifstream ifs(yaml_path);
@@ -1233,6 +1449,14 @@ namespace simple_slam {
     return true;
   }
 
+  /**
+   * @brief Validate and resolve a saved map subdirectory strictly inside the base map directory
+   * @param base_dir_raw Base directory containing saved maps
+   * @param map_name Name of the saved map subdirectory
+   * @param out_dir Output canonical path to the resolved map directory
+   * @param err_msg Output error message populated on failure
+   * @return True if the saved map directory exists and is safely contained, false otherwise
+   */
   inline bool resolveSavedMapDir(const std::string& base_dir_raw, const std::string& map_name, std::filesystem::path& out_dir,
                                  std::string& err_msg) {
     namespace fs = std::filesystem;
@@ -1264,6 +1488,13 @@ namespace simple_slam {
     return true;
   }
 
+  /**
+   * @brief Detect the primary 3D PCD, 2D YAML, and 2D PGM filenames inside a saved map directory
+   * @param dir_path Path to the saved map directory
+   * @param out_pcd Output detected PCD filename, or empty if none found
+   * @param out_yaml Output detected YAML filename, or empty if none found
+   * @param out_pgm Output detected PGM filename, or empty if none found
+   */
   inline void detectMapFilesInDir(const std::filesystem::path& dir_path, std::string& out_pcd, std::string& out_yaml, std::string& out_pgm) {
     namespace fs = std::filesystem;
     out_pcd.clear();
@@ -1309,6 +1540,11 @@ namespace simple_slam {
     }
   }
 
+  /**
+   * @brief Scan a directory for saved map subdirectories and gather 2D/3D file and size metadata
+   * @param dir_raw Base directory path containing saved maps
+   * @return List of saved map entries sorted newest first
+   */
   inline std::vector<saved_map_entry_t> scanSavedMaps(const std::string& dir_raw) {
     namespace fs = std::filesystem;
     std::vector<saved_map_entry_t> out;
@@ -1373,6 +1609,13 @@ namespace simple_slam {
     return out;
   }
 
+  /**
+   * @brief Load a saved 2D PGM/YAML map from a directory into an occupancy grid representation
+   * @param dir_path Path to the saved map directory
+   * @param out_grid Output saved_grid_map_t populated with dimensions, metadata, and occupancy cells
+   * @param err_msg Output error message populated on failure
+   * @return True if the 2D map was loaded successfully, false otherwise
+   */
   inline bool loadSaved2DMap(const std::filesystem::path& dir_path, saved_grid_map_t& out_grid, std::string& err_msg) {
     namespace fs = std::filesystem;
     std::string pcd_file, yaml_file, pgm_file;
@@ -1521,6 +1764,14 @@ namespace simple_slam {
     return true;
   }
 
+  /**
+   * @brief Safely delete a saved map subdirectory and report the number of bytes freed
+   * @param base_dir_raw Base directory containing saved maps
+   * @param map_name Name of the saved map subdirectory to delete
+   * @param freed_bytes Output total number of regular file bytes freed
+   * @param err_msg Output error message populated on failure
+   * @return True if the map directory was deleted, false otherwise
+   */
   inline bool deleteSavedMapDirectory(const std::string& base_dir_raw, const std::string& map_name, uint64_t& freed_bytes, std::string& err_msg) {
     namespace fs = std::filesystem;
     freed_bytes  = 0;

@@ -23,6 +23,10 @@ namespace simple_slam {
 
   class PoseGraphOptimizer : public ext_rclcpp::ExtensionNode {
   public:
+    /**
+     * @brief Construct PoseGraphOptimizer node, configure GTSAM parameters, and initialize ROS 2 interfaces
+     * @param options ROS 2 node configuration options
+     */
     PoseGraphOptimizer(const rclcpp::NodeOptions& options = rclcpp::NodeOptions()) : ext_rclcpp::ExtensionNode("pose_graph_optimizer", options) {
       pose_graph_config_t cfg;
       cfg.use_imu                   = param<bool>("pose_graph_optimizer.use_imu", false);
@@ -81,15 +85,28 @@ namespace simple_slam {
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr graph_pub_;
 
+    /**
+     * @brief Convert a ROS 2 time stamp message to seconds
+     * @param stamp ROS 2 time stamp
+     * @return Time value in seconds
+     */
     static double toSec(const builtin_interfaces::msg::Time& stamp) {
       return static_cast<double>(stamp.sec) + static_cast<double>(stamp.nanosec) * 1e-9;
     }
 
+    /**
+     * @brief Convert a ROS geometry_msgs Pose into a GTSAM Pose3
+     * @param p ROS pose message
+     * @return Equivalent GTSAM Pose3
+     */
     static gtsam::Pose3 toGtsamPose(const geometry_msgs::msg::Pose& p) {
       return gtsam::Pose3(gtsam::Rot3::Quaternion(p.orientation.w, p.orientation.x, p.orientation.y, p.orientation.z),
                           gtsam::Point3(p.position.x, p.position.y, p.position.z));
     }
 
+    /**
+     * @brief Broadcast the current map-to-odom TF transform from the pose graph core
+     */
     void publishMapToOdomTf() {
       gtsam::Pose3 map_to_odom = core_->getMapToOdom();
 
@@ -110,6 +127,10 @@ namespace simple_slam {
       tf_broadcaster_->sendTransform(t);
     }
 
+    /**
+     * @brief Handle incoming IMU messages and push measurements to the pose graph core
+     * @param msg Incoming IMU sensor message
+     */
     void imuCallback(const sensor_msgs::msg::Imu::SharedPtr msg) {
       if (!core_->useImu()) return;
 
@@ -120,6 +141,10 @@ namespace simple_slam {
       core_->pushImu(imu);
     }
 
+    /**
+     * @brief Add a new keyframe odometry factor to the pose graph and publish updated outputs
+     * @param msg Keyframe odometry message
+     */
     void odomCallback(const nav_msgs::msg::Odometry::SharedPtr msg) {
       int kf_id = -1;
       try {
@@ -146,6 +171,10 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Add a loop closure constraint factor to the pose graph and publish updated outputs
+     * @param msg Loop closure constraint odometry message
+     */
     void loopClosureCallback(const nav_msgs::msg::Odometry::SharedPtr msg) {
       int loop_target_id = -1;
       int current_id     = -1;
@@ -173,6 +202,11 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Publish the sorted set of optimized keyframe poses as a nav_msgs::msg::Path message
+     * @param stamp Timestamp to attach to the published path
+     * @param sorted_poses Map of keyframe IDs to optimized GTSAM Pose3 values
+     */
     void publishOptimizedPath(const rclcpp::Time& stamp, const std::map<int, gtsam::Pose3>& sorted_poses) {
       nav_msgs::msg::Path path_msg;
       path_msg.header.stamp    = stamp;

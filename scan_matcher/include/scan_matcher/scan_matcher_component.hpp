@@ -28,7 +28,17 @@ namespace simple_slam {
 
   class ScanMatcher : public ext_rclcpp::ExtensionNode {
   public:
+    /**
+     * @brief Construct ScanMatcher node with ROS 2 node options
+     * @param options ROS 2 node configuration options
+     */
     ScanMatcher(const rclcpp::NodeOptions& options) : ScanMatcher("", options) {}
+
+    /**
+     * @brief Construct ScanMatcher node, load registration parameters, and initialize ROS 2 interfaces
+     * @param name_space Namespace for the ROS 2 node
+     * @param options ROS 2 node configuration options
+     */
     ScanMatcher(const std::string& name_space = "", const rclcpp::NodeOptions& options = rclcpp::NodeOptions())
         : ext_rclcpp::ExtensionNode("scan_matcher", name_space, options) {
       RCLCPP_INFO(this->get_logger(), "Starting Scan Matcher Node...");
@@ -118,14 +128,27 @@ namespace simple_slam {
 
     laser_geometry::LaserProjection projector_;
 
+    /**
+     * @brief Project an incoming 2D LaserScan to a PointCloud2 and run 2D scan matching
+     * @param msg Incoming 2D LaserScan message
+     */
     void scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg) {
       auto cloud_msg = std::make_shared<sensor_msgs::msg::PointCloud2>();
       projector_.projectLaser(*msg, *cloud_msg);
       processCloud(cloud_msg, true);
     }
 
+    /**
+     * @brief Handle incoming 3D PointCloud2 messages and run 3D scan matching
+     * @param msg Incoming PointCloud2 message
+     */
     void cloudCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg) { processCloud(msg, false); }
 
+    /**
+     * @brief Register an input point cloud against the local map and publish pose, TF, and aligned cloud
+     * @param msg Input PointCloud2 message to align
+     * @param is_2d_mode Whether to constrain scan matching to 2D planar motion
+     */
     void processCloud(const sensor_msgs::msg::PointCloud2::SharedPtr& msg, bool is_2d_mode) {
       pcl::PointCloud<pcl::PointXYZ>::Ptr current_cloud(new pcl::PointCloud<pcl::PointXYZ>);
       pcl::fromROSMsg(*msg, *current_cloud);
@@ -157,6 +180,11 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Broadcast the odom-to-base TF transform for the estimated pose
+     * @param stamp Timestamp to attach to the transform
+     * @param pose 4x4 homogeneous transformation matrix in the odometry frame
+     */
     void publishTf(const rclcpp::Time& stamp, const Eigen::Matrix4d& pose) {
       geometry_msgs::msg::TransformStamped t;
       t.header.stamp    = stamp;
@@ -177,6 +205,12 @@ namespace simple_slam {
       tf_broadcaster_->sendTransform(t);
     }
 
+    /**
+     * @brief Publish keyframe odometry with an incremented keyframe ID and validity indicator
+     * @param stamp Timestamp of the keyframe
+     * @param pose 4x4 homogeneous transformation matrix of the keyframe
+     * @param is_valid Whether scan matching succeeded for this keyframe
+     */
     void publishKeyframeOdom(const rclcpp::Time& stamp, const Eigen::Matrix4d& pose, bool is_valid) {
       nav_msgs::msg::Odometry odom_msg;
       odom_msg.header.stamp    = stamp;

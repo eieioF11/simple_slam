@@ -58,6 +58,10 @@ namespace simple_slam {
     double origin_z   = 0.0;
     std::vector<int8_t> data;
 
+    /**
+     * @brief Check whether the 2D occupancy grid contains no valid cells
+     * @return True if width or height is non-positive or the cell buffer is empty, false otherwise
+     */
     bool empty() const { return width <= 0 || height <= 0 || data.empty(); }
   };
 
@@ -75,8 +79,18 @@ namespace simple_slam {
 
   class MapBuilderCore {
   public:
+    /**
+     * @brief Construct the map builder core with the given configuration
+     * @param config Configuration parameters for 3D voxel mapping and 2D occupancy grid generation
+     */
     explicit MapBuilderCore(const map_builder_config_t& config = map_builder_config_t()) : cfg_(config) {}
 
+    /**
+     * @brief Store a voxel-downsampled keyframe point cloud and its raw odometry pose
+     * @param kf_id Unique identifier of the keyframe
+     * @param raw_pose Raw odometry pose of the keyframe when captured
+     * @param cloud World-frame point cloud associated with the keyframe
+     */
     void addKeyframe(int kf_id, const Eigen::Matrix4d& raw_pose, const pcl::PointCloud<pcl::PointXYZ>::Ptr& cloud) {
       if (!cloud) return;
 
@@ -91,6 +105,11 @@ namespace simple_slam {
       keyframe_clouds_[kf_id]    = downsampled_cloud;
     }
 
+    /**
+     * @brief Build or incrementally update the 3D global point cloud and 2D occupancy grid from optimized keyframe poses
+     * @param optimized_poses List of (keyframe ID, optimized world pose) pairs
+     * @return Map build result containing update status, global point cloud, and 2D occupancy grid
+     */
     map_build_result_t buildMap(const std::vector<std::pair<int, Eigen::Matrix4d>>& optimized_poses) {
       std::lock_guard<std::mutex> lock(mtx_);
       map_build_result_t result;
@@ -242,6 +261,11 @@ namespace simple_slam {
       return result;
     }
 
+    /**
+     * @brief Save the latest 3D PCD map and 2D PGM/YAML occupancy grid to a timestamped directory
+     * @param base_dir Optional root output directory; defaults to $HOME/map when empty
+     * @return Map save result indicating success status, summary message, and any errors
+     */
     map_save_result_t saveMaps(const std::string& base_dir = "") const {
       std::lock_guard<std::mutex> lock(mtx_);
       map_save_result_t res;
@@ -346,10 +370,20 @@ namespace simple_slam {
       int32_t x;
       int32_t y;
       int32_t z;
+      /**
+       * @brief Compare two voxel keys for exact coordinate equality
+       * @param o Other VoxelKey to compare against
+       * @return True if all three voxel indices match, false otherwise
+       */
       bool operator==(const VoxelKey& o) const noexcept { return x == o.x && y == o.y && z == o.z; }
     };
 
     struct VoxelKeyHash {
+      /**
+       * @brief Compute a spatial hash value for a 3D voxel key
+       * @param k VoxelKey to hash
+       * @return Combined hash value for unordered container lookup
+       */
       size_t operator()(const VoxelKey& k) const noexcept {
         size_t h = static_cast<size_t>(k.x) * 73856093u;
         h ^= static_cast<size_t>(k.y) * 19349663u;
@@ -382,6 +416,12 @@ namespace simple_slam {
     pcl::PointCloud<pcl::PointXYZ>::Ptr latest_global_cloud_{new pcl::PointCloud<pcl::PointXYZ>()};
     grid_map_data_t latest_grid_map_;
 
+    /**
+     * @brief Check whether two poses differ beyond the configured full-rebuild thresholds
+     * @param a Reference pose matrix
+     * @param b Updated pose matrix
+     * @return True if translation or rotation difference exceeds rebuild thresholds, false otherwise
+     */
     bool poseChanged(const Eigen::Matrix4d& a, const Eigen::Matrix4d& b) const {
       Eigen::Matrix4d delta = a.inverse() * b;
       double dt             = delta.block<3, 1>(0, 3).norm();
@@ -391,6 +431,10 @@ namespace simple_slam {
       return dr > cfg_.rebuild_rot_thresh;
     }
 
+    /**
+     * @brief Accumulate world-frame points into the 3D global voxel centroid map
+     * @param cloud Transformed keyframe point cloud in the world frame
+     */
     void accumulateGlobalVoxels(const pcl::PointCloud<pcl::PointXYZ>& cloud) {
       const float inv_leaf = static_cast<float>(1.0 / std::max(1e-4, cfg_.global_voxel_size));
       for (const auto& pt : cloud.points) {
@@ -405,6 +449,10 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Extract a downsampled global 3D point cloud from the accumulated voxel centroids
+     * @return Shared pointer to the extracted global point cloud
+     */
     pcl::PointCloud<pcl::PointXYZ>::Ptr extractGlobalCloud() const {
       pcl::PointCloud<pcl::PointXYZ>::Ptr out(new pcl::PointCloud<pcl::PointXYZ>);
       out->points.reserve(global_voxels_.size());
@@ -420,6 +468,13 @@ namespace simple_slam {
       return out;
     }
 
+    /**
+     * @brief Allocate or expand the 2D log-odds grid so it covers the requested world-frame bounding box
+     * @param req_min_x Minimum required X coordinate in meters
+     * @param req_max_x Maximum required X coordinate in meters
+     * @param req_min_y Minimum required Y coordinate in meters
+     * @param req_max_y Maximum required Y coordinate in meters
+     */
     void ensureGridBounds(float req_min_x, float req_max_x, float req_min_y, float req_max_y) {
       const float res = static_cast<float>(std::max(1e-3, cfg_.grid_resolution));
       const float pad = static_cast<float>(std::max(cfg_.grid_padding, 0.5));
@@ -466,6 +521,11 @@ namespace simple_slam {
       log_odds_map_ = std::move(new_map);
     }
 
+    /**
+     * @brief Raycast Z-filtered keyframe points from the sensor origin into the 2D log-odds occupancy grid
+     * @param cloud Transformed keyframe point cloud in the world frame
+     * @param origin Sensor position in the world frame used as the raycast origin
+     */
     void integrate2DKeyframe(const pcl::PointCloud<pcl::PointXYZ>& cloud, const Eigen::Vector3d& origin) {
       if (grid_width_ <= 0 || grid_height_ <= 0) return;
 
@@ -522,6 +582,10 @@ namespace simple_slam {
       }
     }
 
+    /**
+     * @brief Convert the internal 2D log-odds map into a standard 0-100 occupancy grid representation
+     * @return Exported 2D occupancy grid map data
+     */
     grid_map_data_t export2DGridMap() const {
       grid_map_data_t grid;
       if (grid_width_ <= 0 || grid_height_ <= 0 || log_odds_map_.empty()) return grid;
