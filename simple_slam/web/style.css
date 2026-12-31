@@ -2724,8 +2724,10 @@ html, body {
   gap: 10px;
 }
 
-/* Optional mpc_navigation Bridge UI (Twist Mode + E-STOP + Goal Banner + Joystick) */
-#nav-quick-actions.hidden {
+/* Optional mpc_navigation & slam_explorer Bridge UI */
+#nav-quick-actions.hidden,
+#explorer-quick-actions.hidden,
+.tab-action-btn.hidden {
   display: none;
 }
 .twist-mode-overlay {

@@ -146,6 +146,10 @@
         joyW: 0,
         joyActive: false,
       },
+      explorer: {
+        available: false,
+        state: "idle",
+      },
       slam: { running: false, launch_file: "", uptime_sec: 0 },
       rosbag: { recording: false, default_dir: "~/rosbag", dir: "~/rosbag", output_path: "", duration_sec: 0, topic_count: 0 },
       topics: [],
@@ -2291,8 +2295,13 @@
       if (typeof msg.nav.max_w === "number") state.system.nav.max_w = msg.nav.max_w;
       if (typeof msg.nav.holonomic === "boolean") state.system.nav.holonomic = msg.nav.holonomic;
     }
+    if (msg.explorer) {
+      state.system.explorer.available = Boolean(msg.explorer.available);
+      state.system.explorer.state = msg.explorer.state || "idle";
+    }
     updateSlamUi();
     updateNavBridgeUi();
+    updateExplorerUi();
 
     // 3. Rosbag status
     if (msg.rosbag) {
@@ -2573,6 +2582,48 @@
     if (lblSub) lblSub.textContent = nav.ems ? "非常停止中" : "非常停止";
     if (estopBanner) estopBanner.classList.toggle("hidden", !nav.ems);
     if (nav.ems && nav.joyActive) stopManualJoystick();
+  }
+
+  function updateExplorerUi() {
+    const exp = state.system.explorer || { available: false, state: "idle" };
+    const locked = Boolean(state.system.conflict && state.system.conflict.active);
+    const show = Boolean(exp.available) && !locked;
+
+    const group = document.getElementById("explorer-quick-actions");
+    const btnToggle = document.getElementById("btn-explore-toggle");
+    const dot = document.getElementById("dot-explore");
+    const lbl = document.getElementById("label-explore-btn");
+    const btnHome = document.getElementById("btn-explore-home");
+    if (!group || !btnToggle || !dot || !lbl) return;
+
+    group.classList.toggle("hidden", !show);
+    if (!show) return;
+
+    const st = exp.state || "idle";
+    const isActive = (st === "exploring" || st === "initializing" || st === "returning_home");
+
+    btnToggle.classList.toggle("danger", isActive);
+    btnToggle.classList.toggle("primary", !isActive);
+    dot.className = "mini-dot" + (isActive ? " running" : "");
+
+    if (st === "exploring") {
+      lbl.textContent = "探索停止 (探索中)";
+    } else if (st === "initializing") {
+      lbl.textContent = "探索停止 (初期化中)";
+    } else if (st === "returning_home") {
+      lbl.textContent = "探索停止 (帰還中)";
+    } else if (st === "paused") {
+      lbl.textContent = "探索再開";
+    } else if (st === "completed") {
+      lbl.textContent = "再探索 (完了)";
+    } else {
+      lbl.textContent = "探索開始";
+    }
+
+    if (btnHome) {
+      const canReturn = (st === "exploring" || st === "paused");
+      btnHome.classList.toggle("hidden", !canReturn);
+    }
   }
 
   function renderTopicList() {
@@ -3027,6 +3078,21 @@
   });
   document.getElementById("btn-goal-mode-cancel").addEventListener("click", () => setGoalMode(false));
   document.getElementById("btn-stop-nav").addEventListener("click", () => sendServerAction("stop_nav"));
+
+  const btnExploreToggle = document.getElementById("btn-explore-toggle");
+  if (btnExploreToggle) {
+    btnExploreToggle.addEventListener("click", () => {
+      const st = (state.system.explorer && state.system.explorer.state) || "idle";
+      const isActive = (st === "exploring" || st === "initializing" || st === "returning_home");
+      sendServerAction("explorer_control", { cmd: isActive ? "stop" : "start" });
+    });
+  }
+  const btnExploreHome = document.getElementById("btn-explore-home");
+  if (btnExploreHome) {
+    btnExploreHome.addEventListener("click", () => {
+      sendServerAction("explorer_control", { cmd: "return_home" });
+    });
+  }
 
   document.getElementById("btn-joystick-close").addEventListener("click", () => setJoystickOpen(false));
   document.getElementById("btn-joy-stop").addEventListener("click", stopManualJoystick);

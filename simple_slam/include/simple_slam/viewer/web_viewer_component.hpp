@@ -174,6 +174,26 @@ namespace simple_slam {
       twist_ems_cli_    = this->create_client<std_srvs::srv::SetBool>(twist_ems_service_);
       planner_end_cli_  = this->create_client<std_srvs::srv::Trigger>("/planner/end");
 
+      // Optional slam_explorer plugin bridge (auto-detected at runtime; zero build-time dependency)
+      explorer_start_cli_       = this->create_client<std_srvs::srv::Trigger>("/slam_explorer/start");
+      explorer_pause_cli_       = this->create_client<std_srvs::srv::Trigger>("/slam_explorer/pause");
+      explorer_stop_cli_        = this->create_client<std_srvs::srv::Trigger>("/slam_explorer/stop");
+      explorer_return_home_cli_ = this->create_client<std_srvs::srv::Trigger>("/slam_explorer/return_home");
+      explorer_status_sub_      = this->create_subscription<std_msgs::msg::String>(
+          "/slam_explorer/status", rclcpp::QoS(10), [this](const std_msgs::msg::String::SharedPtr msg) {
+            if (!msg || msg->data.empty()) return;
+            bool changed = false;
+            {
+              std::lock_guard<std::mutex> lock(explorer_mtx_);
+              if (explorer_state_ != msg->data) {
+                explorer_state_ = msg->data;
+                changed         = true;
+              }
+              explorer_last_seen_ = std::chrono::steady_clock::now();
+            }
+            if (changed && !shutting_down_) publishSystemState();
+          });
+
       goal_sub_ = this->create_subscription<geometry_msgs::msg::PoseStamped>(
           goal_topic_, rclcpp::QoS(10), [this](const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
             if (!msg) return;
@@ -421,6 +441,16 @@ namespace simple_slam {
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr twist_current_topic_sub_;
     rclcpp::Client<std_srvs::srv::SetBool>::SharedPtr twist_ems_cli_;
     rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr planner_end_cli_;
+
+    // Optional slam_explorer plugin bridge state
+    std::mutex explorer_mtx_;
+    std::string explorer_state_ = "idle";
+    std::chrono::steady_clock::time_point explorer_last_seen_{};
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr explorer_status_sub_;
+    rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr explorer_start_cli_;
+    rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr explorer_pause_cli_;
+    rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr explorer_stop_cli_;
+    rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr explorer_return_home_cli_;
 
     std::string custom_launch_dir_;
     std::string default_launch_dir_;
@@ -830,6 +860,31 @@ namespace simple_slam {
     }
 
     /**
+     * @brief Detect whether the optional slam_explorer plugin node/services are active in the ROS graph
+     */
+    bool detectExplorer() {
+      if (explorer_start_cli_ && explorer_start_cli_->service_is_ready()) {
+        return true;
+      }
+      try {
+        auto node_names = this->get_node_names();
+        for (const auto& full : node_names) {
+          std::string base = full;
+          auto slash       = base.find_last_of('/');
+          if (slash != std::string::npos) base = base.substr(slash + 1);
+          if (base == "frontier_explorer") return true;
+        }
+      } catch (const std::exception&) {
+      }
+      std::lock_guard<std::mutex> lock(explorer_mtx_);
+      if (explorer_last_seen_.time_since_epoch().count() > 0) {
+        const double age = std::chrono::duration<double>(std::chrono::steady_clock::now() - explorer_last_seen_).count();
+        if (age < 4.0) return true;
+      }
+      return false;
+    }
+
+    /**
      * @brief Register optional mpc_navigation bridge actions (goal, stop_nav, twist_switch, emergency_stop, manual_twist)
      */
     void registerNavigationBridgeActions() {
@@ -992,6 +1047,71 @@ namespace simple_slam {
                                 if (manual_cmd_pub_) manual_cmd_pub_->publish(tw);
                                 respond(true, "");
                               });
+
+      // 6. Optional slam_explorer control (start / pause / stop / return_home)
+      server_->registerAction(
+          {"explorer_control", "Explorer Control", "primary", "system"},
+          [this](const std::string& raw_json, WebViewerServer::ActionResponder respond) {
+            const std::string cmd = extractJsonStringField(raw_json, "cmd");
+            rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr cli;
+            std::string srv_name;
+            if (cmd == "start") {
+              {
+                std::lock_guard<std::mutex> lock(nav_mtx_);
+                if (ems_active_) {
+                  respond(false, "非常停止 (E-STOP) が有効なため自動探索を開始できません。先に解除してください。");
+                  return;
+                }
+                active_twist_source_ = auto_cmd_vel_topic_;
+                manual_cmd_active_   = false;
+              }
+              if (twist_switch_pub_) {
+                std_msgs::msg::String sw_msg;
+                sw_msg.data = auto_cmd_vel_topic_;
+                twist_switch_pub_->publish(sw_msg);
+              }
+              cli      = explorer_start_cli_;
+              srv_name = "/slam_explorer/start";
+            } else if (cmd == "pause") {
+              cli      = explorer_pause_cli_;
+              srv_name = "/slam_explorer/pause";
+            } else if (cmd == "stop") {
+              cli      = explorer_stop_cli_;
+              srv_name = "/slam_explorer/stop";
+            } else if (cmd == "return_home") {
+              cli      = explorer_return_home_cli_;
+              srv_name = "/slam_explorer/return_home";
+            } else {
+              respond(false, "Unsupported explorer command: " + cmd);
+              return;
+            }
+
+            if (!cli || !cli->service_is_ready()) {
+              respond(false, "Service '" + srv_name + "' is not available. Start SLAM with slam_explorer enabled.");
+              return;
+            }
+
+            auto req = std::make_shared<std_srvs::srv::Trigger::Request>();
+            cli->async_send_request(
+                req, [this, cmd, respond](rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture fut) {
+                  try {
+                    auto res = fut.get();
+                    if (res->success) {
+                      std::lock_guard<std::mutex> lock(explorer_mtx_);
+                      if (cmd == "stop") explorer_state_ = "idle";
+                      else if (cmd == "pause") explorer_state_ = "paused";
+                      else if (cmd == "return_home") explorer_state_ = "returning_home";
+                      else if (cmd == "start" && (explorer_state_ == "idle" || explorer_state_ == "paused" || explorer_state_ == "completed")) {
+                        explorer_state_ = "exploring";
+                      }
+                    }
+                    if (!shutting_down_) publishSystemState();
+                    respond(res->success, res->message.empty() ? ("Explorer " + cmd + " executed.") : res->message);
+                  } catch (const std::exception& e) {
+                    respond(false, std::string("Explorer control failed: ") + e.what());
+                  }
+                });
+          });
     }
 
     /**
@@ -1688,6 +1808,12 @@ namespace simple_slam {
 
       const auto conflict   = detectPeerConflict();
       const auto nav_av     = detectMpcNavigation();
+      const bool exp_av     = detectExplorer();
+      std::string exp_state = "idle";
+      {
+        std::lock_guard<std::mutex> lock(explorer_mtx_);
+        exp_state = exp_av ? explorer_state_ : "idle";
+      }
       const char* act_mode  = slam_nodes_active ? "slam" : (conflict.active ? "localization" : "none");
       std::string twist_mode;
       bool ems_now = false;
@@ -1725,6 +1851,8 @@ namespace simple_slam {
          << ",\"max_vy\":" << manual_max_vy_
          << ",\"max_w\":" << manual_max_w_
          << ",\"holonomic\":" << (manual_holonomic_ ? "true" : "false") << "}"
+         << ",\"explorer\":{\"available\":" << (exp_av ? "true" : "false")
+         << ",\"state\":\"" << escapeJsonString(exp_state) << "\"}"
          << ",\"launch_files\":[";
       for (size_t i = 0; i < launch_files.size(); ++i) {
         if (i > 0) ss << ",";

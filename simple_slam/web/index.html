@@ -40,6 +40,15 @@
             Stop Nav
           </button>
         </div>
+        <div class="tab-group hidden" id="explorer-quick-actions">
+          <button type="button" class="tab-action-btn primary" id="btn-explore-toggle" title="自動探索マッピングの開始 / 停止 (slam_explorer)">
+            <span class="mini-dot" id="dot-explore"></span>
+            <span id="label-explore-btn">探索開始</span>
+          </button>
+          <button type="button" class="tab-action-btn hidden" id="btn-explore-home" title="探索を終了してスタート地点へ帰還 (/slam_explorer/return_home)">
+            &#x2302; 帰還
+          </button>
+        </div>
         <div class="tab-group" id="system-actions">
           <button class="tab-action-btn" id="btn-slam-panel" title="Launch / Stop SLAM">
             <span class="mini-dot" id="dot-slam"></span>
