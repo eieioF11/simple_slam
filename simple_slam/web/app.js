@@ -99,7 +99,7 @@
       local: false,
       current: true,
       path: true,
-      grid2d: true,
+      grid2d: false,
       floor: true,
       axes: true,
     },
@@ -122,6 +122,30 @@
       launchFiles: [],
       launchSig: null,
       launchDirInitialized: false,
+      defaultLaunchFile: "",
+      pendingLaunchFile: "",
+      activeMode: "none",
+      conflict: { active: false, peer_id: "simple_localization", peer_label: "simple_localization", peer_port: 8082, launch_file: "", managed_by_peer: false, nodes: [] },
+      nav: {
+        available: false,
+        can_manual: false,
+        can_goal: false,
+        twist_mode: "auto",
+        lastTwistMode: "auto",
+        ems: false,
+        max_vx: 0.6,
+        max_vy: 0.4,
+        max_w: 1.2,
+        holonomic: false,
+        goal: null,
+        goalMode: false,
+        goalDrag: null,
+        joystickOpen: false,
+        joyVx: 0,
+        joyVy: 0,
+        joyW: 0,
+        joyActive: false,
+      },
       slam: { running: false, launch_file: "", uptime_sec: 0 },
       rosbag: { recording: false, default_dir: "~/rosbag", dir: "~/rosbag", output_path: "", duration_sec: 0, topic_count: 0 },
       topics: [],
@@ -268,6 +292,38 @@
     return out;
   }
 
+  function mat4Invert(m) {
+    const out = new Float32Array(16);
+    const m00 = m[0], m01 = m[1], m02 = m[2], m03 = m[3];
+    const m10 = m[4], m11 = m[5], m12 = m[6], m13 = m[7];
+    const m20 = m[8], m21 = m[9], m22 = m[10], m23 = m[11];
+    const m30 = m[12], m31 = m[13], m32 = m[14], m33 = m[15];
+    const b00 = m00 * m11 - m01 * m10, b01 = m00 * m12 - m02 * m10, b02 = m00 * m13 - m03 * m10;
+    const b03 = m01 * m12 - m02 * m11, b04 = m01 * m13 - m03 * m11, b05 = m02 * m13 - m03 * m12;
+    const b06 = m20 * m31 - m21 * m30, b07 = m20 * m32 - m22 * m30, b08 = m20 * m33 - m23 * m30;
+    const b09 = m21 * m32 - m22 * m31, b10 = m21 * m33 - m23 * m31, b11 = m22 * m33 - m23 * m32;
+    let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+    if (Math.abs(det) < 1e-12) return null;
+    det = 1.0 / det;
+    out[0] = (m11 * b11 - m12 * b10 + m13 * b09) * det;
+    out[1] = (m02 * b10 - m01 * b11 - m03 * b09) * det;
+    out[2] = (m31 * b05 - m32 * b04 + m33 * b03) * det;
+    out[3] = (m22 * b04 - m21 * b05 - m23 * b03) * det;
+    out[4] = (m12 * b08 - m10 * b11 - m13 * b07) * det;
+    out[5] = (m00 * b11 - m02 * b08 + m03 * b07) * det;
+    out[6] = (m32 * b02 - m30 * b05 - m33 * b01) * det;
+    out[7] = (m20 * b05 - m22 * b02 + m23 * b01) * det;
+    out[8] = (m10 * b10 - m11 * b08 + m13 * b06) * det;
+    out[9] = (m01 * b08 - m00 * b10 - m03 * b06) * det;
+    out[10] = (m30 * b04 - m31 * b02 + m33 * b00) * det;
+    out[11] = (m21 * b02 - m20 * b04 - m23 * b00) * det;
+    out[12] = (m11 * b07 - m10 * b09 - m12 * b06) * det;
+    out[13] = (m00 * b09 - m01 * b07 + m02 * b06) * det;
+    out[14] = (m31 * b01 - m30 * b03 - m32 * b00) * det;
+    out[15] = (m20 * b03 - m21 * b01 + m22 * b00) * det;
+    return out;
+  }
+
   // =========================================================================
   // 4. Pure WebGL 3D SLAM Renderer (Zero External Dependencies / Offline-safe)
   // =========================================================================
@@ -304,8 +360,10 @@
         path:    { vbo: null, count: 0 },
         floor:   { vbo: null, count: 0 },
         axes:    { vbo: null, count: 0 },
+        goal:    { vbo: null, count: 0 },
         quad:    { vbo: null, tex: null, hasData: false },
       };
+      this._lastVp = null;
 
       this._initShaders();
       this._initStaticGeometry();
@@ -632,6 +690,64 @@
       this.cam.distance = Math.max(1.5, Math.min(400, this.cam.distance * factor));
     }
 
+    screenToGround(clientX, clientY, groundZ = 0) {
+      if (!this._lastVp) return null;
+      const inv = mat4Invert(this._lastVp);
+      if (!inv) return null;
+      const rect = this.canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
+      const ny = 1 - ((clientY - rect.top) / rect.height) * 2;
+      const unproj = (nz) => {
+        const x = inv[0] * nx + inv[4] * ny + inv[8] * nz + inv[12];
+        const y = inv[1] * nx + inv[5] * ny + inv[9] * nz + inv[13];
+        const z = inv[2] * nx + inv[6] * ny + inv[10] * nz + inv[14];
+        const w = inv[3] * nx + inv[7] * ny + inv[11] * nz + inv[15];
+        return Math.abs(w) < 1e-8 ? null : [x / w, y / w, z / w];
+      };
+      const p0 = unproj(-1);
+      const p1 = unproj(1);
+      if (!p0 || !p1) return null;
+      const dz = p1[2] - p0[2];
+      if (Math.abs(dz) < 1e-6) return null;
+      const t = (groundZ - p0[2]) / dz;
+      if (t < 0 || !isFinite(t)) return null;
+      return [p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1]), groundZ];
+    }
+
+    _drawGoalMarker(vp, gx, gy, gz, yaw, color) {
+      const gl = this.gl;
+      const L = 1.25;
+      const H = 0.35;
+      const cosY = Math.cos(yaw), sinY = Math.sin(yaw);
+      const tipX = gx + L * cosY, tipY = gy + L * sinY;
+      const lwX = tipX - H * Math.cos(yaw - 0.55), lwY = tipY - H * Math.sin(yaw - 0.55);
+      const rwX = tipX - H * Math.cos(yaw + 0.55), rwY = tipY - H * Math.sin(yaw + 0.55);
+      const [r, g, b] = color;
+      const a = 1.0;
+      const verts = [
+        gx, gy, gz + 0.05, r, g, b, a,  tipX, tipY, gz + 0.05, r, g, b, a,
+        tipX, tipY, gz + 0.05, r, g, b, a,  lwX, lwY, gz + 0.05, r, g, b, a,
+        tipX, tipY, gz + 0.05, r, g, b, a,  rwX, rwY, gz + 0.05, r, g, b, a,
+        gx, gy, gz, r, g, b, a,  gx, gy, gz + 0.65, r, g, b, a,
+      ];
+      const segs = 20;
+      const rad = 0.35;
+      for (let i = 0; i < segs; i++) {
+        const a0 = (i / segs) * Math.PI * 2;
+        const a1 = ((i + 1) / segs) * Math.PI * 2;
+        verts.push(
+          gx + rad * Math.cos(a0), gy + rad * Math.sin(a0), gz + 0.05, r, g, b, a,
+          gx + rad * Math.cos(a1), gy + rad * Math.sin(a1), gz + 0.05, r, g, b, a
+        );
+      }
+      if (!this.buffers.goal.vbo) this.buffers.goal.vbo = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers.goal.vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.DYNAMIC_DRAW);
+      this.buffers.goal.count = verts.length / 7;
+      this._drawColoredLines(this.buffers.goal, vp, 1.0);
+    }
+
     _bindInteractions() {
       const c = this.canvas;
       let dragging = false;
@@ -641,6 +757,16 @@
       c.addEventListener("contextmenu", (e) => e.preventDefault());
 
       c.addEventListener("mousedown", (e) => {
+        if (this.mode !== "preview" && state.system.nav.goalMode && e.button === 0) {
+          const z = state.hasPose ? state.robotPos[2] : 0;
+          const pt = this.screenToGround(e.clientX, e.clientY, z);
+          if (pt) {
+            state.system.nav.goalDrag = { x: pt[0], y: pt[1], z: pt[2], yaw: 0 };
+            mode = "goal";
+            dragging = true;
+            return;
+          }
+        }
         dragging = true;
         lastX = e.clientX;
         lastY = e.clientY;
@@ -649,6 +775,15 @@
 
       window.addEventListener("mousemove", (e) => {
         if (!dragging) return;
+        if (mode === "goal" && state.system.nav.goalDrag) {
+          const g = state.system.nav.goalDrag;
+          const pt = this.screenToGround(e.clientX, e.clientY, g.z);
+          if (pt) {
+            const dx = pt[0] - g.x, dy = pt[1] - g.y;
+            if (Math.hypot(dx, dy) > 0.08) g.yaw = Math.atan2(dy, dx);
+          }
+          return;
+        }
         const dx = e.clientX - lastX;
         const dy = e.clientY - lastY;
         lastX = e.clientX;
@@ -660,7 +795,15 @@
         }
       });
 
-      window.addEventListener("mouseup", () => { dragging = false; });
+      window.addEventListener("mouseup", () => {
+        if (dragging && mode === "goal" && state.system.nav.goalDrag) {
+          const g = state.system.nav.goalDrag;
+          state.system.nav.goalDrag = null;
+          setGoalMode(false);
+          sendServerAction("set_goal", { x: g.x, y: g.y, z: g.z, yaw: g.yaw });
+        }
+        dragging = false;
+      });
 
       c.addEventListener("wheel", (e) => {
         e.preventDefault();
@@ -753,6 +896,7 @@
       const proj = mat4Perspective(Math.PI / 3.2, aspect, 0.1, 1000.0);
       const view = mat4LookAt(eye, this.cam.target, [0, 0, 1]);
       const vp = mat4Multiply(proj, view);
+      this._lastVp = vp;
 
       gl.viewport(0, 0, this.canvas.width, this.canvas.height);
       gl.clearColor(0.06, 0.075, 0.10, 1.0);
@@ -823,6 +967,18 @@
         if (this.mode === "global" && state.hasOdom) {
           const mvpOdom = mat4Multiply(vp, mat4Scale(state.odomPose, 0.6));
           this._drawColoredLines(this.buffers.axes, mvpOdom, 0.45);
+        }
+      }
+
+      // 6. Active Navigation Goal / Goal Drag Preview (when mpc_navigation is active)
+      if (this.mode === "global" && state.system.nav.available) {
+        const g = state.system.nav.goal;
+        if (Array.isArray(g) && g.length >= 4) {
+          this._drawGoalMarker(vp, g[0], g[1], g[2], g[3], [0.98, 0.45, 0.96]);
+        }
+        const gd = state.system.nav.goalDrag;
+        if (gd) {
+          this._drawGoalMarker(vp, gd.x, gd.y, gd.z, gd.yaw, [0.22, 0.85, 0.98]);
         }
       }
     }
@@ -991,6 +1147,19 @@
       return [this.offsetX + gx * this.scale, this.offsetY + gy * this.scale];
     }
 
+    canvasToWorld(clientX, clientY) {
+      if (!this.meta) return null;
+      const rect = this.canvas.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const cx = (clientX - rect.left) * dpr;
+      const cy = (clientY - rect.top) * dpr;
+      const gx = (cx - this.offsetX) / this.scale;
+      const gy = (cy - this.offsetY) / this.scale;
+      const wx = this.meta.originX + gx * this.meta.resolution;
+      const wy = this.meta.originY + (this.meta.height - gy) * this.meta.resolution;
+      return [wx, wy];
+    }
+
     render() {
       if (this.canvas.clientWidth === 0 || this.canvas.clientHeight === 0) return;
       this.resize();
@@ -1059,19 +1228,69 @@
         ctx.stroke();
         ctx.restore();
       }
+
+      // Overlay Active Goal & Goal Drag Preview on 2D Map
+      if (!this.isPreview && state.system.nav.available) {
+        const drawGoal2D = (gx, gy, yaw, color) => {
+          const [cx, cy] = this.worldToCanvas(gx, gy);
+          ctx.save();
+          ctx.translate(cx, cy);
+          ctx.rotate(-yaw);
+          ctx.strokeStyle = color;
+          ctx.fillStyle = color;
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.arc(0, 0, 7, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(22, 0);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(26, 0);
+          ctx.lineTo(17, -5);
+          ctx.lineTo(17, 5);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        };
+        const g = state.system.nav.goal;
+        if (Array.isArray(g) && g.length >= 4) drawGoal2D(g[0], g[1], g[3], "#f472b6");
+        const gd = state.system.nav.goalDrag;
+        if (gd) drawGoal2D(gd.x, gd.y, gd.yaw, "#38bdf8");
+      }
     }
 
     _bindInteractions() {
       const c = this.canvas;
       let dragging = false;
+      let goalDragging = false;
       let lastX = 0, lastY = 0;
 
       c.addEventListener("mousedown", (e) => {
+        if (!this.isPreview && state.system.nav.goalMode && e.button === 0) {
+          const wpt = this.canvasToWorld(e.clientX, e.clientY);
+          if (wpt) {
+            const z = state.hasPose ? state.robotPos[2] : 0;
+            state.system.nav.goalDrag = { x: wpt[0], y: wpt[1], z, yaw: 0 };
+            goalDragging = true;
+            return;
+          }
+        }
         dragging = true;
         lastX = e.clientX;
         lastY = e.clientY;
       });
       window.addEventListener("mousemove", (e) => {
+        if (goalDragging && state.system.nav.goalDrag) {
+          const wpt = this.canvasToWorld(e.clientX, e.clientY);
+          if (wpt) {
+            const g = state.system.nav.goalDrag;
+            const dx = wpt[0] - g.x, dy = wpt[1] - g.y;
+            if (Math.hypot(dx, dy) > 0.08) g.yaw = Math.atan2(dy, dx);
+          }
+          return;
+        }
         if (!dragging) return;
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         this.offsetX += (e.clientX - lastX) * dpr;
@@ -1079,7 +1298,17 @@
         lastX = e.clientX;
         lastY = e.clientY;
       });
-      window.addEventListener("mouseup", () => { dragging = false; });
+      window.addEventListener("mouseup", () => {
+        if (goalDragging && state.system.nav.goalDrag) {
+          const g = state.system.nav.goalDrag;
+          state.system.nav.goalDrag = null;
+          goalDragging = false;
+          setGoalMode(false);
+          sendServerAction("set_goal", { x: g.x, y: g.y, z: g.z, yaw: g.yaw });
+          return;
+        }
+        dragging = false;
+      });
 
       c.addEventListener("wheel", (e) => {
         e.preventDefault();
@@ -1585,6 +1814,11 @@
       case "system_state":
         handleSystemState(msg);
         break;
+      case "launch_conflict":
+        if (msg.conflict) state.system.conflict = msg.conflict;
+        openConflictModal(msg.target_launch || document.getElementById("slam-launch-select").value || "", state.system.conflict);
+        updateSlamUi();
+        break;
       case "rosbag_list":
         handleRosbagList(msg);
         break;
@@ -1621,6 +1855,17 @@
         if (typeof msg.clients === "number") {
           state.clients = msg.clients;
         }
+        if ("goal" in msg) {
+          state.system.nav.goal = Array.isArray(msg.goal) ? msg.goal : null;
+        }
+        if (typeof msg.ems === "boolean" && msg.ems !== state.system.nav.ems) {
+          state.system.nav.ems = msg.ems;
+          updateNavBridgeUi();
+        }
+        if (typeof msg.twist_mode === "string" && msg.twist_mode !== state.system.nav.twist_mode) {
+          state.system.nav.twist_mode = msg.twist_mode;
+          updateNavBridgeUi();
+        }
         updateTelemetryHud();
         break;
       case "log":
@@ -1635,8 +1880,19 @@
       case "action_result": {
         const btn = document.querySelector(`[data-action-id="${msg.id}"]`);
         if (btn) btn.disabled = false;
-        if (msg.id === "slam_start" || msg.id === "slam_stop") {
+        if (msg.id === "slam_start" || msg.id === "slam_stop" || msg.id === "stop_peer_launch") {
+          const stopOnlyBtn = document.getElementById("btn-conflict-stop-only");
+          const stopStartBtn = document.getElementById("btn-conflict-stop-start");
+          const stopPeerBtn = document.getElementById("btn-slam-stop-peer");
+          const lockStopBtn = document.getElementById("btn-lock-stop-peer");
+          if (stopOnlyBtn) stopOnlyBtn.disabled = false;
+          if (stopStartBtn) stopStartBtn.disabled = false;
+          if (stopPeerBtn) stopPeerBtn.disabled = false;
+          if (lockStopBtn) lockStopBtn.disabled = false;
+          if (msg.success) closeConflictModal();
           updateSlamUi();
+        } else if (msg.id === "manual_twist") {
+          break;
         } else if (msg.id === "rosbag_start" || msg.id === "rosbag_stop") {
           updateRosbagUi();
         } else if (msg.id === "system_shutdown") {
@@ -1752,8 +2008,9 @@
   // =========================================================================
   const CURRENT_VIEWER_ID = "simple_slam";
   const DEFAULT_VIEWERS = [
-    { id: "simple_slam",    label: "simple_slam",    description: "SLAM / Mapping",   defaultPort: 8080 },
-    { id: "mpc_navigation", label: "mpc_navigation", description: "Navigation / MPC", defaultPort: 8081 },
+    { id: "simple_slam",         label: "simple_slam",         description: "SLAM / Mapping",             defaultPort: 8080 },
+    { id: "mpc_navigation",      label: "mpc_navigation",      description: "Navigation / MPC",           defaultPort: 8081 },
+    { id: "simple_localization", label: "simple_localization", description: "Localization / Initial Pose", defaultPort: 8082 },
   ];
 
   function buildViewerUrl(port) {
@@ -1790,6 +2047,8 @@
         current: isCurrent,
         status,
         rosConfirmed: Boolean(ros && ros.online),
+        launchRunning: Boolean(ros && ros.launch_running),
+        launchFile: (ros && ros.launch_file) || "",
       };
     };
 
@@ -1869,8 +2128,14 @@
 
     for (const v of entries) {
       const url = buildViewerUrl(v.port);
+      const isSlamRun = (v.id === "simple_slam") && (v.launchRunning || state.system.activeMode === "slam");
+      const isLocRun = (v.id === "simple_localization") && (v.launchRunning || state.system.activeMode === "localization");
       const row = document.createElement("div");
-      row.className = "viewer-item" + (v.current ? " current" : "") + (v.status === "offline" ? " offline" : "");
+      row.className = "viewer-item"
+        + (v.current ? " current" : "")
+        + (v.status === "offline" ? " offline" : "")
+        + (isSlamRun ? " running-slam" : "")
+        + (isLocRun ? " running-loc" : "");
 
       const mainBtn = document.createElement("button");
       mainBtn.type = "button";
@@ -1890,6 +2155,20 @@
       name.className = "viewer-item-name";
       name.textContent = v.label;
 
+      head.appendChild(name);
+
+      if (isSlamRun) {
+        const runBadge = document.createElement("span");
+        runBadge.className = "viewer-badge running-slam";
+        runBadge.textContent = "実行中";
+        head.appendChild(runBadge);
+      } else if (isLocRun) {
+        const runBadge = document.createElement("span");
+        runBadge.className = "viewer-badge running-loc";
+        runBadge.textContent = "実行中";
+        head.appendChild(runBadge);
+      }
+
       const badge = document.createElement("span");
       if (v.current) {
         badge.className = "viewer-badge current";
@@ -1905,12 +2184,11 @@
         badge.textContent = "Offline";
       }
 
-      head.appendChild(name);
       head.appendChild(badge);
 
       const meta = document.createElement("div");
       meta.className = "viewer-item-meta";
-      meta.textContent = `${v.description} • :${v.port}`;
+      meta.textContent = `${v.description} • :${v.port}` + ((isSlamRun || isLocRun) && v.launchFile ? ` • ${v.launchFile}` : "");
 
       info.appendChild(head);
       info.appendChild(meta);
@@ -1978,19 +2256,43 @@
     }
 
     // 1. Launch files (rebuild dropdown only when list changes)
+    if (typeof msg.default_launch_file === "string") {
+      state.system.defaultLaunchFile = msg.default_launch_file;
+    }
     const files = Array.isArray(msg.launch_files) ? msg.launch_files : [];
-    const launchSig = files.map((f) => f.name).join("|");
+    const launchSig = files.map((f) => f.name).join("|") + "::" + state.system.defaultLaunchFile;
     if (launchSig !== state.system.launchSig) {
       state.system.launchFiles = files;
       state.system.launchSig = launchSig;
       renderLaunchDropdown();
     }
 
-    // 2. SLAM status
+    // 2. SLAM status, Peer conflict status, & Optional mpc_navigation bridge status
     if (msg.slam) {
       state.system.slam = msg.slam;
     }
+    if (msg.conflict) {
+      state.system.conflict = msg.conflict;
+    }
+    if (typeof msg.active_mode === "string") {
+      state.system.activeMode = msg.active_mode;
+    } else {
+      state.system.activeMode = state.system.slam.running ? "slam" : (state.system.conflict.active ? "localization" : "none");
+    }
+    updateActiveModeBadge();
+    if (msg.nav) {
+      state.system.nav.available = Boolean(msg.nav.available);
+      state.system.nav.can_manual = Boolean(msg.nav.can_manual);
+      state.system.nav.can_goal = Boolean(msg.nav.can_goal);
+      state.system.nav.twist_mode = msg.nav.twist_mode || state.system.nav.twist_mode;
+      state.system.nav.ems = Boolean(msg.nav.ems);
+      if (typeof msg.nav.max_vx === "number") state.system.nav.max_vx = msg.nav.max_vx;
+      if (typeof msg.nav.max_vy === "number") state.system.nav.max_vy = msg.nav.max_vy;
+      if (typeof msg.nav.max_w === "number") state.system.nav.max_w = msg.nav.max_w;
+      if (typeof msg.nav.holonomic === "boolean") state.system.nav.holonomic = msg.nav.holonomic;
+    }
     updateSlamUi();
+    updateNavBridgeUi();
 
     // 3. Rosbag status
     if (msg.rosbag) {
@@ -2059,7 +2361,8 @@
 
   function renderLaunchDropdown() {
     const sel = document.getElementById("slam-launch-select");
-    const prev = sel.value || localStorage.getItem("simple_slam_launch_file") || "";
+    const serverDefault = state.system.defaultLaunchFile || "";
+    const prev = sel.value || serverDefault || localStorage.getItem("simple_slam_launch_file") || "";
     sel.innerHTML = "";
     if (state.system.launchFiles.length === 0) {
       const opt = document.createElement("option");
@@ -2078,14 +2381,48 @@
     }
     if (matchedPrev) {
       sel.value = prev;
+    } else if (serverDefault && state.system.launchFiles.some((f) => f.name === serverDefault)) {
+      sel.value = serverDefault;
     } else {
       const preferred = state.system.launchFiles.find((f) => f.name.includes("no_viewer"));
       if (preferred) sel.value = preferred.name;
     }
   }
 
+  function openConflictModal(targetLaunch, conflict) {
+    state.system.pendingLaunchFile = targetLaunch || "";
+    const modal = document.getElementById("modal-launch-conflict");
+    if (!modal) return;
+    const warnEl = document.getElementById("conflict-warn-text");
+    const detailEl = document.getElementById("conflict-detail-text");
+    const peerName = (conflict && conflict.peer_label) || "simple_localization";
+    const infoParts = [];
+    if (conflict && conflict.launch_file) infoParts.push(`Launch: ${conflict.launch_file}`);
+    if (conflict && Array.isArray(conflict.nodes) && conflict.nodes.length) infoParts.push(`Nodes: ${conflict.nodes.join(", ")}`);
+    warnEl.textContent = `現在 ${peerName} が起動中です。SLAM と Localization は同時に起動できません。`;
+    detailEl.textContent = infoParts.length
+      ? `${infoParts.join(" / ")} — 先に停止してから SLAM を起動してください。`
+      : `先に ${peerName} を停止してから SLAM を起動してください。`;
+    modal.classList.remove("hidden");
+  }
+
+  function closeConflictModal() {
+    const modal = document.getElementById("modal-launch-conflict");
+    if (modal) modal.classList.add("hidden");
+  }
+
+  function updateActiveModeBadge() {
+    const badge = document.getElementById("active-mode-badge");
+    const lbl = document.getElementById("active-mode-label");
+    if (!badge || !lbl) return;
+    const mode = state.system.activeMode || "none";
+    badge.className = "active-mode-badge " + (mode === "slam" ? "slam" : (mode === "localization" ? "localization" : "idle"));
+    lbl.textContent = mode === "slam" ? "SLAM 実行中" : (mode === "localization" ? "Localization 実行中" : "待機中");
+  }
+
   function updateSlamUi() {
     const slam = state.system.slam;
+    const conflict = state.system.conflict || { active: false };
     const dotTop = document.getElementById("dot-slam");
     const dotBan = document.getElementById("dot-slam-banner");
     const lblTop = document.getElementById("label-slam-btn");
@@ -2093,15 +2430,149 @@
     const btnStart = document.getElementById("btn-slam-start");
     const btnStop = document.getElementById("btn-slam-stop");
     const sel = document.getElementById("slam-launch-select");
+    const conflictBanner = document.getElementById("slam-conflict-banner");
+    const conflictText = document.getElementById("slam-conflict-text");
 
     dotTop.className = "mini-dot" + (slam.running ? " running" : "");
     dotBan.className = "mini-dot" + (slam.running ? " running" : "");
     lblTop.textContent = slam.running ? `SLAM (${formatDuration(slam.uptime_sec)})` : "SLAM";
     txtBan.textContent = slam.running ? `RUNNING: ${slam.launch_file} (${formatDuration(slam.uptime_sec)})` : "IDLE";
 
+    if (conflictBanner && conflictText) {
+      if (conflict.active) {
+        const extra = conflict.launch_file ? ` (${conflict.launch_file})` : (conflict.nodes && conflict.nodes.length ? ` (${conflict.nodes.join(", ")})` : "");
+        conflictText.textContent = `⚠ simple_localization が起動中です${extra}。同時起動不可`;
+        conflictBanner.classList.remove("hidden");
+      } else {
+        conflictBanner.classList.add("hidden");
+      }
+    }
+
+    // Center full-workspace lock overlay when simple_localization is running
+    const lockOverlay = document.getElementById("peer-lock-overlay");
+    if (lockOverlay) {
+      if (conflict.active) {
+        const parts = [];
+        if (conflict.launch_file) parts.push(`Launch: ${conflict.launch_file}`);
+        if (Array.isArray(conflict.nodes) && conflict.nodes.length) parts.push(`Nodes: ${conflict.nodes.join(", ")}`);
+        const detailEl = document.getElementById("peer-lock-detail");
+        if (detailEl) detailEl.textContent = parts.join(" / ");
+        lockOverlay.classList.remove("hidden");
+      } else {
+        lockOverlay.classList.add("hidden");
+      }
+    }
+    document.querySelectorAll("#server-actions button").forEach((b) => {
+      b.disabled = Boolean(conflict.active);
+    });
+
     btnStart.disabled = slam.running || state.system.launchFiles.length === 0;
     btnStop.disabled = !slam.running;
     sel.disabled = slam.running;
+  }
+
+  function setGoalMode(enabled) {
+    const nav = state.system.nav;
+    const on = Boolean(enabled) && nav.available && nav.can_goal && !(state.system.conflict && state.system.conflict.active);
+    nav.goalMode = on;
+    if (!on) nav.goalDrag = null;
+    const btn = document.getElementById("btn-set-goal-mode");
+    const ban = document.getElementById("goal-mode-banner");
+    if (btn) btn.classList.toggle("active", on);
+    if (ban) ban.classList.toggle("hidden", !on);
+    document.body.style.cursor = on ? "crosshair" : "";
+  }
+
+  function setJoystickOpen(open) {
+    const nav = state.system.nav;
+    const show = Boolean(open) && nav.available && nav.can_manual && !(state.system.conflict && state.system.conflict.active);
+    nav.joystickOpen = show;
+    const box = document.getElementById("joystick-overlay");
+    if (box) box.classList.toggle("hidden", !show);
+    if (!show) stopManualJoystick();
+  }
+
+  function stopManualJoystick() {
+    const nav = state.system.nav;
+    const wasActive = nav.joyActive || Math.abs(nav.joyVx) > 1e-4 || Math.abs(nav.joyW) > 1e-4;
+    nav.joyVx = 0;
+    nav.joyVy = 0;
+    nav.joyW = 0;
+    nav.joyActive = false;
+    updateJoystickVisual(0, 0);
+    if (wasActive && nav.available) {
+      sendServerAction("manual_twist", { vx: 0, vy: 0, w: 0, stop: true });
+    }
+  }
+
+  function updateJoystickVisual(nx, ny) {
+    const knob = document.getElementById("joy-knob");
+    const vec = document.getElementById("joy-vec");
+    const rd = document.getElementById("joy-readout");
+    const maxR = 54;
+    const px = nx * maxR;
+    const py = ny * maxR;
+    if (knob) knob.style.transform = `translate(${px}px, ${py}px)`;
+    if (vec) {
+      const len = Math.hypot(px, py);
+      const ang = Math.atan2(py, px) * (180 / Math.PI);
+      vec.style.width = `${len}px`;
+      vec.style.transform = `rotate(${ang}deg)`;
+    }
+    const nav = state.system.nav;
+    if (rd) rd.textContent = `vx: ${nav.joyVx.toFixed(2)} m/s | w: ${nav.joyW.toFixed(2)} rad/s`;
+  }
+
+  function updateNavBridgeUi() {
+    const nav = state.system.nav;
+    const locked = Boolean(state.system.conflict && state.system.conflict.active);
+    const showNav = nav.available && !locked;
+
+    const topGroup = document.getElementById("nav-quick-actions");
+    const twistOverlay = document.getElementById("twist-mode-overlay");
+    const jskOverlay = document.getElementById("jsk-overlay");
+    const estopBanner = document.getElementById("estop-banner");
+    const btnGoal = document.getElementById("btn-set-goal-mode");
+    const btnStopNav = document.getElementById("btn-stop-nav");
+
+    if (topGroup) topGroup.classList.toggle("hidden", !showNav || !nav.can_goal);
+    if (btnGoal) btnGoal.classList.toggle("hidden", !nav.can_goal);
+    if (btnStopNav) btnStopNav.classList.toggle("hidden", !nav.can_goal);
+
+    const showTwist = showNav && nav.can_manual;
+    if (twistOverlay) twistOverlay.classList.toggle("hidden", !showTwist);
+    if (jskOverlay) jskOverlay.classList.toggle("shifted-down", showTwist);
+
+    if (!showNav) {
+      if (nav.goalMode) setGoalMode(false);
+      if (nav.joystickOpen) setJoystickOpen(false);
+      if (estopBanner) estopBanner.classList.add("hidden");
+      return;
+    }
+
+    const btnAuto = document.getElementById("btn-twist-auto");
+    const btnMan = document.getElementById("btn-twist-manual");
+    const isManual = nav.twist_mode === "manual";
+    if (btnAuto) btnAuto.classList.toggle("active", !isManual);
+    if (btnMan) btnMan.classList.toggle("active", isManual);
+
+    // Auto-show joystick when entering MANUAL mode, auto-hide when switching to AUTO
+    if (nav.twist_mode !== nav.lastTwistMode) {
+      nav.lastTwistMode = nav.twist_mode;
+      setJoystickOpen(isManual);
+    }
+
+    const btnEstop = document.getElementById("btn-estop");
+    const lblEstop = document.getElementById("label-estop");
+    const lblSub = document.getElementById("label-estop-sub");
+    if (btnEstop) {
+      btnEstop.classList.toggle("active", nav.ems);
+      btnEstop.setAttribute("aria-pressed", nav.ems ? "true" : "false");
+    }
+    if (lblEstop) lblEstop.textContent = nav.ems ? "RELEASE" : "E-STOP";
+    if (lblSub) lblSub.textContent = nav.ems ? "非常停止中" : "非常停止";
+    if (estopBanner) estopBanner.classList.toggle("hidden", !nav.ems);
+    if (nav.ems && nav.joyActive) stopManualJoystick();
   }
 
   function renderTopicList() {
@@ -2494,6 +2965,10 @@
       return;
     }
     localStorage.setItem("simple_slam_launch_file", file);
+    if (state.system.conflict && state.system.conflict.active) {
+      openConflictModal(file, state.system.conflict);
+      return;
+    }
     document.getElementById("btn-slam-start").disabled = true;
     sendServerAction("slam_start", { launch_file: file });
   });
@@ -2502,6 +2977,174 @@
     document.getElementById("btn-slam-stop").disabled = true;
     sendServerAction("slam_stop");
   });
+
+  document.getElementById("btn-slam-stop-peer").addEventListener("click", () => {
+    document.getElementById("btn-slam-stop-peer").disabled = true;
+    sendServerAction("stop_peer_launch");
+  });
+  document.getElementById("btn-conflict-close").addEventListener("click", closeConflictModal);
+  document.getElementById("btn-conflict-cancel").addEventListener("click", closeConflictModal);
+  document.getElementById("btn-conflict-stop-only").addEventListener("click", () => {
+    document.getElementById("btn-conflict-stop-only").disabled = true;
+    sendServerAction("stop_peer_launch");
+  });
+  document.getElementById("btn-conflict-stop-start").addEventListener("click", () => {
+    const file = state.system.pendingLaunchFile || document.getElementById("slam-launch-select").value;
+    if (!file) return;
+    document.getElementById("btn-conflict-stop-start").disabled = true;
+    sendServerAction("slam_start", { launch_file: file, stop_peer: true });
+  });
+
+  // Peer Lock Overlay buttons (when simple_localization is active)
+  document.getElementById("btn-lock-goto-peer").addEventListener("click", () => {
+    const port = (state.system.conflict && state.system.conflict.peer_port) || 8082;
+    window.location.href = buildViewerUrl(port);
+  });
+  document.getElementById("btn-lock-stop-peer").addEventListener("click", () => {
+    document.getElementById("btn-lock-stop-peer").disabled = true;
+    sendServerAction("stop_peer_launch");
+  });
+
+  // Optional mpc_navigation Bridge Controls (AUTO/MANUAL, E-STOP, Goal Mode, Manual Joystick)
+  document.getElementById("btn-twist-auto").addEventListener("click", () => {
+    setJoystickOpen(false);
+    sendServerAction("twist_switch", { source: "auto" });
+  });
+  document.getElementById("btn-twist-manual").addEventListener("click", () => {
+    setJoystickOpen(true);
+    sendServerAction("twist_switch", { source: "manual" });
+  });
+  document.getElementById("btn-estop").addEventListener("click", () => {
+    const next = !state.system.nav.ems;
+    if (next) stopManualJoystick();
+    sendServerAction("emergency_stop", { enable: next });
+  });
+  document.getElementById("btn-estop-release").addEventListener("click", () => {
+    sendServerAction("emergency_stop", { enable: false });
+  });
+  document.getElementById("btn-set-goal-mode").addEventListener("click", () => {
+    setGoalMode(!state.system.nav.goalMode);
+  });
+  document.getElementById("btn-goal-mode-cancel").addEventListener("click", () => setGoalMode(false));
+  document.getElementById("btn-stop-nav").addEventListener("click", () => sendServerAction("stop_nav"));
+
+  document.getElementById("btn-joystick-close").addEventListener("click", () => setJoystickOpen(false));
+  document.getElementById("btn-joy-stop").addEventListener("click", stopManualJoystick);
+
+  // Draggable joystick window
+  (function initJoystickDragAndPad() {
+    const box = document.getElementById("joystick-overlay");
+    const bar = document.getElementById("joystick-drag-bar");
+    const pad = document.getElementById("joy-pad");
+    if (!box || !bar || !pad) return;
+
+    let movingBox = false, startX = 0, startY = 0, origLeft = 0, origTop = 0;
+    bar.addEventListener("pointerdown", (e) => {
+      if (e.target.closest("button")) return;
+      const r = box.getBoundingClientRect();
+      const pr = box.parentElement.getBoundingClientRect();
+      box.style.left = `${r.left - pr.left}px`;
+      box.style.top = `${r.top - pr.top}px`;
+      box.style.right = "auto";
+      box.style.bottom = "auto";
+      origLeft = r.left - pr.left;
+      origTop = r.top - pr.top;
+      startX = e.clientX;
+      startY = e.clientY;
+      movingBox = true;
+      bar.setPointerCapture(e.pointerId);
+    });
+    bar.addEventListener("pointermove", (e) => {
+      if (!movingBox) return;
+      box.style.left = `${Math.max(4, origLeft + (e.clientX - startX))}px`;
+      box.style.top = `${Math.max(4, origTop + (e.clientY - startY))}px`;
+    });
+    bar.addEventListener("pointerup", () => { movingBox = false; });
+
+    let padPointerId = null;
+    const applyStick = (clientX, clientY) => {
+      const r = pad.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const maxR = r.width * 0.36;
+      let dx = (clientX - cx) / maxR;
+      let dy = (clientY - cy) / maxR;
+      const mag = Math.hypot(dx, dy);
+      if (mag > 1) { dx /= mag; dy /= mag; }
+      const nav = state.system.nav;
+      nav.joyVx = -dy * nav.max_vx;
+      nav.joyW = -dx * nav.max_w;
+      nav.joyActive = true;
+      updateJoystickVisual(dx, dy);
+      sendServerAction("manual_twist", { vx: nav.joyVx, vy: 0, w: nav.joyW, stop: false });
+    };
+    pad.addEventListener("pointerdown", (e) => {
+      if (state.system.nav.ems) return;
+      padPointerId = e.pointerId;
+      pad.setPointerCapture(e.pointerId);
+      applyStick(e.clientX, e.clientY);
+    });
+    pad.addEventListener("pointermove", (e) => {
+      if (padPointerId !== e.pointerId) return;
+      applyStick(e.clientX, e.clientY);
+    });
+    const endPad = (e) => {
+      if (padPointerId !== e.pointerId) return;
+      padPointerId = null;
+      stopManualJoystick();
+    };
+    pad.addEventListener("pointerup", endPad);
+    pad.addEventListener("pointercancel", endPad);
+
+    // Keyboard teleop (WASD / Arrow keys while joystick panel is open) + Esc / G shortcuts
+    const pressed = new Set();
+    const syncKeys = () => {
+      const nav = state.system.nav;
+      if (!nav.joystickOpen || nav.ems || !nav.available) return;
+      let nx = 0, ny = 0;
+      if (pressed.has("KeyW") || pressed.has("ArrowUp")) ny -= 1;
+      if (pressed.has("KeyS") || pressed.has("ArrowDown")) ny += 1;
+      if (pressed.has("KeyA") || pressed.has("ArrowLeft")) nx -= 1;
+      if (pressed.has("KeyD") || pressed.has("ArrowRight")) nx += 1;
+      if (nx === 0 && ny === 0) {
+        if (nav.joyActive && padPointerId === null) stopManualJoystick();
+        return;
+      }
+      nav.joyVx = -ny * nav.max_vx;
+      nav.joyW = -nx * nav.max_w;
+      nav.joyActive = true;
+      updateJoystickVisual(nx, ny);
+      sendServerAction("manual_twist", { vx: nav.joyVx, vy: 0, w: nav.joyW, stop: false });
+    };
+    window.addEventListener("keydown", (e) => {
+      const tag = (e.target && e.target.tagName) || "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "Escape" && state.system.nav.goalMode) {
+        setGoalMode(false);
+        return;
+      }
+      if ((e.key === "g" || e.key === "G") && state.system.nav.available && state.system.nav.can_goal) {
+        setGoalMode(!state.system.nav.goalMode);
+        return;
+      }
+      if (state.system.nav.joystickOpen && ["KeyW", "KeyA", "KeyS", "KeyD", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.code)) {
+        e.preventDefault();
+        pressed.add(e.code);
+        syncKeys();
+      }
+    });
+    window.addEventListener("keyup", (e) => {
+      if (pressed.delete(e.code)) syncKeys();
+    });
+
+    // Periodic 10Hz heartbeat while stick or key is held so deadman timeout stays satisfied
+    setInterval(() => {
+      const nav = state.system.nav;
+      if (nav.joyActive && nav.available && !nav.ems && !(state.system.conflict && state.system.conflict.active)) {
+        sendServerAction("manual_twist", { vx: nav.joyVx, vy: nav.joyVy, w: nav.joyW, stop: false });
+      }
+    }, 100);
+  })();
 
   // Rosbag actions
   document.getElementById("bag-dir-input").addEventListener("input", (e) => {

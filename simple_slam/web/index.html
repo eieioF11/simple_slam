@@ -20,6 +20,10 @@
           <span class="brand-title">simple_slam</span>
           <span class="brand-caret" aria-hidden="true">&#x25BE;</span>
         </button>
+        <span class="active-mode-badge idle" id="active-mode-badge" title="現在実行中の自己位置推定モード (SLAM / Localization)">
+          <span class="active-mode-dot"></span>
+          <span id="active-mode-label">待機中</span>
+        </span>
         <span class="conn-label" id="conn-label">Connecting...</span>
       </div>
 
@@ -28,6 +32,14 @@
 
       <!-- Top Tab-style Action Buttons (system controls + server actions + client quick actions) -->
       <div class="action-strip" id="action-tabs" aria-label="Actions">
+        <div class="tab-group hidden" id="nav-quick-actions">
+          <button type="button" class="tab-action-btn" id="btn-set-goal-mode" title="地図上ドラッグでゴール指定 (G)">
+            &#x2316; Set Goal
+          </button>
+          <button type="button" class="tab-action-btn danger" id="btn-stop-nav" title="自律移動を停止 (/planner/end)">
+            Stop Nav
+          </button>
+        </div>
         <div class="tab-group" id="system-actions">
           <button class="tab-action-btn" id="btn-slam-panel" title="Launch / Stop SLAM">
             <span class="mini-dot" id="dot-slam"></span>
@@ -69,6 +81,10 @@
         <div class="status-banner" id="slam-status-banner">
           <span class="mini-dot" id="dot-slam-banner"></span>
           <span id="slam-status-text">IDLE</span>
+        </div>
+        <div class="conflict-banner hidden" id="slam-conflict-banner">
+          <div class="conflict-banner-msg" id="slam-conflict-text">&#x26A0; simple_localization が起動中です（同時起動不可）</div>
+          <button class="mini-btn danger" id="btn-slam-stop-peer">Localization を停止</button>
         </div>
         <div class="ctrl-group">
           <label for="slam-launch-dir-input">Launch Directory (empty = auto)</label>
@@ -215,6 +231,25 @@
       </div>
     </div>
 
+    <!-- Launch Conflict Warning Modal (SLAM vs Localization mutual exclusion) -->
+    <div class="modal-backdrop hidden" id="modal-launch-conflict" role="dialog" aria-modal="true" aria-labelledby="conflict-modal-title">
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <span id="conflict-modal-title">&#x26A0; 起動競合の警告</span>
+          <button class="icon-btn" id="btn-conflict-close">&times;</button>
+        </div>
+        <div class="modal-body">
+          <p class="modal-warn" id="conflict-warn-text">simple_localization が起動中です。SLAM と Localization は同時に起動できません。</p>
+          <p class="modal-note" id="conflict-detail-text">先に simple_localization を停止してから SLAM を起動してください。</p>
+        </div>
+        <div class="modal-footer">
+          <button class="solid-btn" id="btn-conflict-cancel">キャンセル</button>
+          <button class="solid-btn danger" id="btn-conflict-stop-only">Localization を停止</button>
+          <button class="solid-btn primary" id="btn-conflict-stop-start">停止して SLAM を起動</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Delete Saved Maps Confirmation Modal -->
     <div class="modal-backdrop hidden" id="modal-delete-maps" role="dialog" aria-modal="true" aria-labelledby="delete-maps-modal-title">
       <div class="modal-dialog">
@@ -236,6 +271,78 @@
 
     <!-- Main Workspace -->
     <main class="workspace">
+      <!-- Mutual-Exclusion Full-Workspace Lock Overlay (shown when simple_localization is running) -->
+      <div class="peer-lock-overlay hidden" id="peer-lock-overlay" role="alertdialog" aria-modal="true" aria-labelledby="peer-lock-title">
+        <div class="peer-lock-card">
+          <div class="peer-lock-icon">&#x26A0;</div>
+          <div class="peer-lock-title" id="peer-lock-title">Localization 実行中</div>
+          <div class="peer-lock-sub" id="peer-lock-sub">現在 simple_localization が実行中のため、SLAM 画面の操作はロックされています。</div>
+          <div class="peer-lock-detail" id="peer-lock-detail"></div>
+          <div class="peer-lock-actions">
+            <button type="button" class="solid-btn primary" id="btn-lock-goto-peer">Localization 画面へ移動</button>
+            <button type="button" class="solid-btn danger" id="btn-lock-stop-peer">Localization を停止して解除</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Optional mpc_navigation Overlay: AUTO/MANUAL Switch + E-STOP (hidden unless mpc_navigation is active) -->
+      <div class="twist-mode-overlay hidden" id="twist-mode-overlay" role="group" aria-label="Twist Mode &amp; Emergency Stop">
+        <div class="twist-switch-seg" id="twist-mode-pill" title="自律移動(AUTO) / 手動操作(MANUAL) 切替 (/twist_bridge/switch)">
+          <button type="button" id="btn-twist-auto" class="active" data-twist-mode="auto">
+            <span class="twist-seg-dot"></span>
+            <span>AUTO</span>
+          </button>
+          <button type="button" id="btn-twist-manual" data-twist-mode="manual">
+            <span class="twist-seg-dot"></span>
+            <span>MANUAL</span>
+          </button>
+        </div>
+        <button type="button" class="estop-fab" id="btn-estop" aria-pressed="false" title="非常停止スイッチ (/twist_bridge/ems)">
+          <span class="estop-fab-ring" aria-hidden="true"></span>
+          <span class="estop-fab-main" id="label-estop">E-STOP</span>
+          <span class="estop-fab-sub" id="label-estop-sub">非常停止</span>
+        </button>
+      </div>
+
+      <!-- Emergency Stop Active Banner -->
+      <div class="estop-banner hidden" id="estop-banner" role="alert">
+        <span class="estop-banner-text">&#x26A0; EMERGENCY STOP ACTIVE &mdash; 非常停止中 (/twist_bridge/ems)</span>
+        <button type="button" class="mini-btn estop-release-btn" id="btn-estop-release">解除 (Release)</button>
+      </div>
+
+      <!-- Goal Mode Guide Banner -->
+      <div class="goal-mode-banner hidden" id="goal-mode-banner">
+        <span>GOAL 指定モード: 地図上をクリック＆ドラッグして目的地と向きを指定（Esc でキャンセル）</span>
+        <button type="button" class="mini-btn" id="btn-goal-mode-cancel">キャンセル</button>
+      </div>
+
+      <!-- Floating Draggable Manual Virtual Joystick (hidden unless mpc_navigation is active & toggled) -->
+      <div class="joystick-overlay hidden" id="joystick-overlay" role="region" aria-label="Manual Virtual Joystick">
+        <div class="joystick-drag-bar" id="joystick-drag-bar" title="ドラッグして移動">
+          <div class="joy-title">Manual Control</div>
+          <button type="button" class="joy-close-btn" id="btn-joystick-close" title="閉じる">&times;</button>
+        </div>
+        <div class="joystick-body">
+          <div class="joy-pad" id="joy-pad">
+            <div class="joy-ring outer"></div>
+            <div class="joy-ring inner"></div>
+            <div class="joy-cross-h"></div>
+            <div class="joy-cross-v"></div>
+            <span class="joy-axis-lbl top">+X</span>
+            <span class="joy-axis-lbl bottom">-X</span>
+            <span class="joy-axis-lbl left">+W</span>
+            <span class="joy-axis-lbl right">-W</span>
+            <div class="joy-vec" id="joy-vec"></div>
+            <div class="joy-knob" id="joy-knob"></div>
+          </div>
+          <div class="joy-readout" id="joy-readout">vx: 0.00 m/s | w: 0.00 rad/s</div>
+          <div class="joy-footer">
+            <button type="button" class="mini-btn danger" id="btn-joy-stop">停止 (0)</button>
+            <span class="joy-hint">WASD / 矢印キー対応</span>
+          </div>
+        </div>
+      </div>
+
       <!-- 3D View Container (Global / Local / Split) -->
       <section class="view-pane active" id="pane-3d">
         <div class="viewport-grid" id="viewport-grid" data-layout="global">
@@ -318,7 +425,7 @@
             <label class="ctrl-check"><input type="checkbox" id="layer-local" /> Local Map in Global View</label>
             <label class="ctrl-check"><input type="checkbox" id="layer-current" checked /> Current Scan (White)</label>
             <label class="ctrl-check"><input type="checkbox" id="layer-path" checked /> Optimized Path (Green)</label>
-            <label class="ctrl-check"><input type="checkbox" id="layer-grid2d" checked /> 2D Occupancy Plane</label>
+            <label class="ctrl-check"><input type="checkbox" id="layer-grid2d" /> 2D Occupancy Plane</label>
             <label class="ctrl-check"><input type="checkbox" id="layer-floor" checked /> Ground Reference Grid</label>
             <label class="ctrl-check"><input type="checkbox" id="layer-axes" checked /> TF Axes (map / base / odom)</label>
             <label class="ctrl-check"><input type="checkbox" id="layer-jsk" checked /> JSK PieChart Overlay</label>

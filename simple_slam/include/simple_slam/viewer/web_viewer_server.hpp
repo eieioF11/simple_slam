@@ -171,6 +171,31 @@ namespace simple_slam {
   }
 
   /**
+   * @brief Extract a double field value by key from a raw JSON object string
+   * @param json Raw JSON string
+   * @param key Name of the JSON field to extract
+   * @param default_val Fallback value returned if the key is absent or invalid
+   * @param found Optional output flag set to true when a valid number is parsed
+   * @return Extracted double value or default_val
+   */
+  inline double extractJsonDoubleField(const std::string& json, const std::string& key, double default_val = 0.0, bool* found = nullptr) {
+    if (found) *found = false;
+    const std::string pattern = "\"" + key + "\"";
+    size_t key_pos            = json.find(pattern);
+    if (key_pos == std::string::npos) return default_val;
+    size_t colon_pos = json.find(':', key_pos + pattern.size());
+    if (colon_pos == std::string::npos) return default_val;
+    size_t i = colon_pos + 1;
+    while (i < json.size() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\n' || json[i] == '\r')) ++i;
+    if (i >= json.size()) return default_val;
+    char* end_ptr = nullptr;
+    double val    = std::strtod(json.c_str() + i, &end_ptr);
+    if (end_ptr == json.c_str() + i) return default_val;
+    if (found) *found = true;
+    return val;
+  }
+
+  /**
    * @brief Extract an array of string values by key from a raw JSON object string
    * @param json Raw JSON string
    * @param key Name of the JSON array field to extract

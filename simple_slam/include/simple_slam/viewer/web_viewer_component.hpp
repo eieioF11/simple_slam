@@ -20,16 +20,21 @@
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
+#include <geometry_msgs/msg/twist.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <rcl_interfaces/msg/log.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <std_srvs/srv/set_bool.hpp>
 #include <std_srvs/srv/trigger.hpp>
 
+#include <tf2/LinearMath/Quaternion.h>
 #include <tf2_eigen/tf2_eigen.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
@@ -78,8 +83,11 @@ namespace simple_slam {
         server_cfg.web_root = pkg_share_dir.empty() ? "web" : (pkg_share_dir + "/web");
       }
 
-      custom_launch_dir_ = param<std::string>("web_viewer.launch_dir", "");
-      custom_config_dir_ = param<std::string>("web_viewer.config_dir", "");
+      custom_launch_dir_   = param<std::string>("web_viewer.launch_dir", "");
+      custom_config_dir_   = param<std::string>("web_viewer.config_dir", "");
+      default_launch_file_ = param<std::string>("web_viewer.default_launch_file", "");
+      auto_start_launch_   = param<std::string>("web_viewer.auto_start_launch", "");
+      launch_extra_args_   = param<std::string>("web_viewer.launch_args", "");
       if (!pkg_share_dir.empty()) {
         default_launch_dir_ = pkg_share_dir + "/launch";
         default_config_dir_ = pkg_share_dir + "/config";
@@ -94,6 +102,19 @@ namespace simple_slam {
       map_frame_id_  = param<std::string>("web_viewer.map_frame_id", "map");
       odom_frame_id_ = param<std::string>("web_viewer.odom_frame_id", "odom");
       base_frame_id_ = param<std::string>("web_viewer.base_frame_id", "base_link");
+
+      // Optional mpc_navigation bridge parameters (auto-activated only when mpc_navigation is running)
+      goal_topic_           = param<std::string>("web_viewer.topic_name.goal", "/goal_pose");
+      auto_cmd_vel_topic_   = param<std::string>("web_viewer.topic_name.auto_cmd_vel", "/auto/cmd_vel");
+      manual_cmd_vel_topic_ = param<std::string>("web_viewer.topic_name.manual_cmd_vel", "/manual/cmd_vel");
+      twist_switch_topic_   = param<std::string>("web_viewer.topic_name.twist_switch", "/twist_bridge/switch");
+      twist_ems_service_    = param<std::string>("web_viewer.topic_name.twist_ems", "/twist_bridge/ems");
+      manual_max_vx_        = std::max(0.05, param<double>("web_viewer.manual_control.max_vx", 0.6));
+      manual_max_vy_        = std::max(0.05, param<double>("web_viewer.manual_control.max_vy", 0.4));
+      manual_max_w_         = std::max(0.1, param<double>("web_viewer.manual_control.max_w", 1.2));
+      manual_holonomic_     = param<bool>("web_viewer.manual_control.holonomic", false);
+      manual_timeout_sec_   = std::max(0.15, param<double>("web_viewer.manual_control.timeout_sec", 0.5));
+      active_twist_source_  = auto_cmd_vel_topic_;
 
       max_global_points_  = static_cast<size_t>(param<int>("web_viewer.max_global_points", 300000));
       max_local_points_   = static_cast<size_t>(param<int>("web_viewer.max_local_points", 100000));
@@ -129,6 +150,72 @@ namespace simple_slam {
       });
 
       // SLAM Launch / Rosbag / Maps / Shutdown 制御アクション・HTTPエンドポイント登録
+      stop_launch_srv_ = this->create_service<std_srvs::srv::Trigger>(
+          "/simple_slam/web_viewer/stop_launch",
+          [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>, std::shared_ptr<std_srvs::srv::Trigger::Response> res) {
+            bool stopped = false;
+            {
+              std::lock_guard<std::mutex> lock(sys_mtx_);
+              stopped = slam_proc_.stop(5000);
+            }
+            if (!shutting_down_) {
+              publishSystemState();
+            }
+            res->success = true;
+            res->message = stopped ? "Stopped simple_slam launch process." : "simple_slam launch was not running.";
+            RCLCPP_INFO(this->get_logger(), "Peer requested stop_launch: %s", res->message.c_str());
+          });
+      peer_stop_cli_ = this->create_client<std_srvs::srv::Trigger>("/simple_localization/web_viewer/stop_launch");
+
+      // Optional mpc_navigation bridge publishers / subscribers / service clients
+      goal_pub_         = this->create_publisher<geometry_msgs::msg::PoseStamped>(goal_topic_, rclcpp::QoS(10));
+      manual_cmd_pub_   = this->create_publisher<geometry_msgs::msg::Twist>(manual_cmd_vel_topic_, rclcpp::QoS(10));
+      twist_switch_pub_ = this->create_publisher<std_msgs::msg::String>(twist_switch_topic_, rclcpp::QoS(10));
+      twist_ems_cli_    = this->create_client<std_srvs::srv::SetBool>(twist_ems_service_);
+      planner_end_cli_  = this->create_client<std_srvs::srv::Trigger>("/planner/end");
+
+      goal_sub_ = this->create_subscription<geometry_msgs::msg::PoseStamped>(
+          goal_topic_, rclcpp::QoS(10), [this](const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
+            if (!msg) return;
+            const auto& q   = msg->pose.orientation;
+            const double yw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+            std::lock_guard<std::mutex> lock(nav_mtx_);
+            has_goal_  = true;
+            goal_pose_ = Eigen::Vector4d(msg->pose.position.x, msg->pose.position.y, msg->pose.position.z, yw);
+          });
+
+      twist_switch_sub_ = this->create_subscription<std_msgs::msg::String>(
+          twist_switch_topic_, rclcpp::QoS(10), [this](const std_msgs::msg::String::SharedPtr msg) {
+            if (!msg || msg->data.empty()) return;
+            std::lock_guard<std::mutex> lock(nav_mtx_);
+            active_twist_source_ = msg->data;
+          });
+
+      {
+        rclcpp::SubscriptionOptions latched_opts;
+        latched_opts.use_intra_process_comm = rclcpp::IntraProcessSetting::Disable;
+
+        twist_ems_state_sub_ = this->create_subscription<std_msgs::msg::Bool>(
+            "/twist_bridge/ems_state", rclcpp::QoS(1).transient_local().reliable(),
+            [this](const std_msgs::msg::Bool::SharedPtr msg) {
+              if (!msg) return;
+              std::lock_guard<std::mutex> lock(nav_mtx_);
+              ems_active_ = msg->data;
+              if (ems_active_) manual_cmd_active_ = false;
+            },
+            latched_opts);
+
+        twist_current_topic_sub_ = this->create_subscription<std_msgs::msg::String>(
+            "/twist_bridge/current_topic", rclcpp::QoS(1).transient_local().reliable(),
+            [this](const std_msgs::msg::String::SharedPtr msg) {
+              if (!msg || msg->data.empty()) return;
+              std::lock_guard<std::mutex> lock(nav_mtx_);
+              active_twist_source_ = msg->data;
+            },
+            latched_opts);
+      }
+
+      registerNavigationBridgeActions();
       registerSystemActions();
       registerMapHttpEndpoints();
 
@@ -160,12 +247,14 @@ namespace simple_slam {
             int port       = extractJsonIntField(msg->data, "port", 0);
             if (id.empty() || id == "simple_slam" || port <= 0 || port > 65535) return;
             peer_viewer_info_t info;
-            info.id          = id;
-            info.label       = extractJsonStringField(msg->data, "label");
-            info.description = extractJsonStringField(msg->data, "description");
+            info.id             = id;
+            info.label          = extractJsonStringField(msg->data, "label");
+            info.description    = extractJsonStringField(msg->data, "description");
             if (info.label.empty()) info.label = id;
-            info.port      = static_cast<uint16_t>(port);
-            info.last_seen = std::chrono::steady_clock::now();
+            info.port           = static_cast<uint16_t>(port);
+            info.launch_running = extractJsonBoolField(msg->data, "launch_running", false);
+            info.launch_file    = extractJsonStringField(msg->data, "launch_file");
+            info.last_seen      = std::chrono::steady_clock::now();
             std::lock_guard<std::mutex> lock(peer_mtx_);
             peer_viewers_[id] = std::move(info);
           });
@@ -184,6 +273,30 @@ namespace simple_slam {
         RCLCPP_INFO(this->get_logger(), "Web Viewer ready! Open http://<host-ip>:%u in any browser on the network (web_root=%s)",
                     server_cfg.port, server_cfg.web_root.c_str());
       }
+
+      this->get_node_base_interface()->get_context()->add_pre_shutdown_callback([this]() {
+        shutting_down_ = true;
+        rosbag_proc_.stop(3000);
+        slam_proc_.stop(3000);
+      });
+
+      if (!auto_start_launch_.empty()) {
+        std::string target_launch = auto_start_launch_;
+        std::thread([this, target_launch]() {
+          std::this_thread::sleep_for(std::chrono::milliseconds(500));
+          if (shutting_down_) return;
+          auto conflict = detectPeerConflict();
+          if (conflict.active) {
+            RCLCPP_WARN(this->get_logger(), "Auto-start '%s' skipped because %s is already active.",
+                        target_launch.c_str(), conflict.peer_label.c_str());
+            return;
+          }
+          std::string err;
+          if (!startManagedSlamLaunch(target_launch, err)) {
+            RCLCPP_WARN(this->get_logger(), "Auto-start '%s' failed: %s", target_launch.c_str(), err.c_str());
+          }
+        }).detach();
+      }
     }
 
     /**
@@ -194,6 +307,9 @@ namespace simple_slam {
       shutting_down_ = true;
       if (server_) {
         server_->stop();
+      }
+      if (manual_cmd_pub_) {
+        manual_cmd_pub_->publish(geometry_msgs::msg::Twist{});
       }
       rosbag_proc_.stop(5000);
       slam_proc_.stop(5000);
@@ -254,14 +370,63 @@ namespace simple_slam {
       std::string id;
       std::string label;
       std::string description;
-      uint16_t port = 0;
+      uint16_t port       = 0;
+      bool launch_running = false;
+      std::string launch_file;
       std::chrono::steady_clock::time_point last_seen;
+    };
+    struct conflict_info_t {
+      bool active          = false;
+      std::string peer_id  = "simple_localization";
+      std::string peer_label = "simple_localization";
+      uint16_t peer_port   = 8082;
+      std::string launch_file;
+      bool managed_by_peer = false;
+      std::vector<std::string> nodes;
     };
     std::mutex peer_mtx_;
     std::unordered_map<std::string, peer_viewer_info_t> peer_viewers_;
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr stop_launch_srv_;
+    rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr peer_stop_cli_;
+
+    // Optional mpc_navigation bridge state (visible on UI only when mpc_navigation is active)
+    struct nav_availability_t {
+      bool available  = false;
+      bool can_manual = false;
+      bool can_goal   = false;
+    };
+    std::string goal_topic_;
+    std::string auto_cmd_vel_topic_;
+    std::string manual_cmd_vel_topic_;
+    std::string twist_switch_topic_;
+    std::string twist_ems_service_;
+    double manual_max_vx_      = 0.6;
+    double manual_max_vy_      = 0.4;
+    double manual_max_w_       = 1.2;
+    bool manual_holonomic_     = false;
+    double manual_timeout_sec_ = 0.5;
+    std::mutex nav_mtx_;
+    std::string active_twist_source_;
+    bool ems_active_        = false;
+    bool manual_cmd_active_ = false;
+    std::chrono::steady_clock::time_point last_manual_cmd_time_{};
+    bool has_goal_ = false;
+    Eigen::Vector4d goal_pose_{0.0, 0.0, 0.0, 0.0};
+    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr goal_pub_;
+    rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_sub_;
+    rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr manual_cmd_pub_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr twist_switch_pub_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr twist_switch_sub_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr twist_ems_state_sub_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr twist_current_topic_sub_;
+    rclcpp::Client<std_srvs::srv::SetBool>::SharedPtr twist_ems_cli_;
+    rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr planner_end_cli_;
 
     std::string custom_launch_dir_;
     std::string default_launch_dir_;
+    std::string default_launch_file_;
+    std::string auto_start_launch_;
+    std::string launch_extra_args_;
     std::string custom_config_dir_;
     std::string default_config_dir_;
     std::string default_rosbag_dir_;
@@ -469,45 +634,419 @@ namespace simple_slam {
     }
 
     /**
+     * @brief Split whitespace-separated launch argument tokens (e.g. "use_sim_time:=true robot_type:=ugv")
+     * @param s Raw launch argument string
+     * @return Vector of individual CLI tokens
+     */
+    static std::vector<std::string> splitLaunchArgs(const std::string& s) {
+      std::vector<std::string> out;
+      std::istringstream iss(s);
+      std::string tok;
+      while (iss >> tok) out.push_back(tok);
+      return out;
+    }
+
+    /**
+     * @brief Detect whether simple_localization is currently running (via peer registry or active ROS 2 nodes)
+     * @return Conflict status including peer metadata and conflicting node names
+     */
+    conflict_info_t detectPeerConflict() {
+      conflict_info_t c;
+      const auto now = std::chrono::steady_clock::now();
+      {
+        std::lock_guard<std::mutex> lock(peer_mtx_);
+        auto it = peer_viewers_.find("simple_localization");
+        if (it != peer_viewers_.end() && std::chrono::duration<double>(now - it->second.last_seen).count() <= 5.0) {
+          c.peer_label = it->second.label;
+          c.peer_port  = it->second.port;
+          if (it->second.launch_running) {
+            c.active          = true;
+            c.managed_by_peer = true;
+            c.launch_file     = it->second.launch_file;
+          }
+        }
+      }
+      if (!c.managed_by_peer && peer_stop_cli_ && peer_stop_cli_->service_is_ready()) {
+        // Peer viewer is alive even if registry heartbeat just arrived
+      }
+      try {
+        auto node_names = this->get_node_names();
+        for (const auto& full : node_names) {
+          std::string base = full;
+          auto slash       = base.find_last_of('/');
+          if (slash != std::string::npos) base = base.substr(slash + 1);
+          if (base == "map_localizer" || base == "initial_pose_estimator") {
+            c.active = true;
+            if (std::find(c.nodes.begin(), c.nodes.end(), base) == c.nodes.end()) {
+              c.nodes.push_back(base);
+            }
+          }
+        }
+      } catch (const std::exception&) {
+      }
+      if (c.active && !c.managed_by_peer && peer_stop_cli_ && peer_stop_cli_->service_is_ready()) {
+        // Check again if peer viewer actually owns it
+        std::lock_guard<std::mutex> lock(peer_mtx_);
+        auto it = peer_viewers_.find("simple_localization");
+        if (it != peer_viewers_.end() && it->second.launch_running) {
+          c.managed_by_peer = true;
+          c.launch_file     = it->second.launch_file;
+        }
+      }
+      return c;
+    }
+
+    /**
+     * @brief Serialize a conflict_info_t into a JSON object string
+     * @param c Conflict info struct
+     * @return JSON object representation
+     */
+    static std::string serializeConflictJson(const conflict_info_t& c) {
+      std::ostringstream ss;
+      ss << "{\"active\":" << (c.active ? "true" : "false")
+         << ",\"peer_id\":\"" << escapeJsonString(c.peer_id)
+         << "\",\"peer_label\":\"" << escapeJsonString(c.peer_label)
+         << "\",\"peer_port\":" << c.peer_port
+         << ",\"launch_file\":\"" << escapeJsonString(c.launch_file)
+         << "\",\"managed_by_peer\":" << (c.managed_by_peer ? "true" : "false")
+         << ",\"nodes\":[";
+      for (size_t i = 0; i < c.nodes.size(); ++i) {
+        if (i > 0) ss << ",";
+        ss << "\"" << escapeJsonString(c.nodes[i]) << "\"";
+      }
+      ss << "]}";
+      return ss.str();
+    }
+
+    /**
+     * @brief Request the peer localization WebViewer to stop its running launch and wait for nodes to exit
+     * @param msg_out Output status or error message
+     * @return True if peer was stopped and no conflicting nodes remain
+     */
+    bool stopPeerLocalization(std::string& msg_out) {
+      if (!peer_stop_cli_ || !peer_stop_cli_->wait_for_service(std::chrono::seconds(2))) {
+        msg_out = "simple_localization の停止サービスに接続できません。別ターミナルで起動している場合は手動で停止してください。";
+        return false;
+      }
+      auto req = std::make_shared<std_srvs::srv::Trigger::Request>();
+      auto fut = peer_stop_cli_->async_send_request(req);
+      if (fut.wait_for(std::chrono::seconds(8)) != std::future_status::ready) {
+        msg_out = "simple_localization の停止要求がタイムアウトしました。";
+        return false;
+      }
+      auto res = fut.get();
+      if (!res->success) {
+        msg_out = res->message;
+        return false;
+      }
+      // Wait up to 2.5s for conflicting nodes to disappear from ROS graph
+      for (int i = 0; i < 25; ++i) {
+        if (shutting_down_) return false;
+        auto c = detectPeerConflict();
+        if (!c.active) {
+          msg_out = res->message;
+          return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+      auto rem = detectPeerConflict();
+      if (rem.active) {
+        msg_out = "simple_localization の一部ノードが外部プロセスとして稼働中のままです。手動で停止してください。";
+        return false;
+      }
+      msg_out = res->message;
+      return true;
+    }
+
+    /**
+     * @brief Resolve launch file name and start managed ros2 launch process with configured launch_args
+     * @param launch_file Launch file name (basename)
+     * @param err Output error message on failure
+     * @return True on successful process launch
+     */
+    bool startManagedSlamLaunch(const std::string& launch_file, std::string& err) {
+      auto files = scanLaunchFiles(getLaunchSearchDirs());
+      std::string matched_path;
+      for (const auto& f : files) {
+        if (f.name == launch_file) {
+          matched_path = f.path;
+          break;
+        }
+      }
+      if (matched_path.empty()) {
+        err = "Launch file not found: " + launch_file;
+        return false;
+      }
+      std::vector<std::string> cmd = {"ros2", "launch", matched_path};
+      for (const auto& tok : splitLaunchArgs(launch_extra_args_)) {
+        cmd.push_back(tok);
+      }
+      bool ok = false;
+      {
+        std::lock_guard<std::mutex> lock(sys_mtx_);
+        ok = slam_proc_.start(cmd, launch_file, matched_path, err);
+      }
+      if (!shutting_down_) publishSystemState();
+      if (ok) {
+        RCLCPP_INFO(this->get_logger(), "Started SLAM launch: %s (%s)", launch_file.c_str(), matched_path.c_str());
+      } else {
+        RCLCPP_WARN(this->get_logger(), "Failed to start SLAM launch: %s", err.c_str());
+      }
+      return ok;
+    }
+
+    /**
+     * @brief Detect whether mpc_navigation (twist_bridge / planner / control) is currently available in the ROS graph
+     * @return Availability flags for overall nav, manual/mode/EMS control, and goal sending
+     */
+    nav_availability_t detectMpcNavigation() const {
+      nav_availability_t nav;
+      bool has_twist_node = false;
+      bool has_goal_node  = false;
+      try {
+        auto node_names = this->get_node_names();
+        for (const auto& full : node_names) {
+          std::string base = full;
+          auto slash       = base.find_last_of('/');
+          if (slash != std::string::npos) base = base.substr(slash + 1);
+          if (base == "twist_bridge_node") {
+            has_twist_node = true;
+          } else if (base == "global_path_planner_node" || base == "mpc_path_planner_node" || base == "control_node") {
+            has_goal_node = true;
+          }
+        }
+      } catch (const std::exception&) {
+      }
+      if (!has_twist_node && twist_ems_cli_ && twist_ems_cli_->service_is_ready()) {
+        has_twist_node = true;
+      }
+      if (!has_goal_node && planner_end_cli_ && planner_end_cli_->service_is_ready()) {
+        has_goal_node = true;
+      }
+      nav.can_manual = has_twist_node;
+      nav.can_goal   = has_goal_node;
+      nav.available  = nav.can_manual || nav.can_goal;
+      return nav;
+    }
+
+    /**
+     * @brief Register optional mpc_navigation bridge actions (goal, stop_nav, twist_switch, emergency_stop, manual_twist)
+     */
+    void registerNavigationBridgeActions() {
+      // 1. Send Goal (/goal_pose)
+      server_->registerAction({"set_goal", "Set Goal", "primary", "system"},
+                              [this](const std::string& raw_json, WebViewerServer::ActionResponder respond) {
+                                bool has_x = false, has_y = false;
+                                double x   = extractJsonDoubleField(raw_json, "x", 0.0, &has_x);
+                                double y   = extractJsonDoubleField(raw_json, "y", 0.0, &has_y);
+                                double z   = extractJsonDoubleField(raw_json, "z", 0.0);
+                                double yaw = extractJsonDoubleField(raw_json, "yaw", 0.0);
+                                if (!has_x || !has_y || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(yaw)) {
+                                  respond(false, "Invalid goal coordinates.");
+                                  return;
+                                }
+                                geometry_msgs::msg::PoseStamped msg;
+                                msg.header.frame_id = map_frame_id_;
+                                msg.header.stamp    = this->now();
+                                msg.pose.position.x = x;
+                                msg.pose.position.y = y;
+                                msg.pose.position.z = z;
+                                tf2::Quaternion q;
+                                q.setRPY(0.0, 0.0, yaw);
+                                msg.pose.orientation.x = q.x();
+                                msg.pose.orientation.y = q.y();
+                                msg.pose.orientation.z = q.z();
+                                msg.pose.orientation.w = q.w();
+                                if (goal_pub_) goal_pub_->publish(msg);
+                                {
+                                  std::lock_guard<std::mutex> lock(nav_mtx_);
+                                  has_goal_  = true;
+                                  goal_pose_ = Eigen::Vector4d(x, y, z, yaw);
+                                }
+                                std::ostringstream ss;
+                                ss << std::fixed << std::setprecision(2) << "Goal sent: (" << x << ", " << y << ") yaw="
+                                   << (yaw * 180.0 / 3.14159265358979323846) << " deg";
+                                RCLCPP_INFO(this->get_logger(), "%s", ss.str().c_str());
+                                respond(true, ss.str());
+                              });
+
+      // 2. Stop Navigation (/planner/end)
+      server_->registerAction({"stop_nav", "Stop Nav", "danger", "system"},
+                              [this](const std::string& /*raw_json*/, WebViewerServer::ActionResponder respond) {
+                                if (!planner_end_cli_ || !planner_end_cli_->service_is_ready()) {
+                                  respond(false, "Service '/planner/end' is not available.");
+                                  return;
+                                }
+                                auto req = std::make_shared<std_srvs::srv::Trigger::Request>();
+                                planner_end_cli_->async_send_request(
+                                    req, [this, respond](rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture fut) {
+                                      try {
+                                        auto res = fut.get();
+                                        {
+                                          std::lock_guard<std::mutex> lock(nav_mtx_);
+                                          has_goal_ = false;
+                                        }
+                                        respond(res->success, res->message.empty() ? "Navigation stopped." : res->message);
+                                      } catch (const std::exception& e) {
+                                        respond(false, std::string("Stop nav failed: ") + e.what());
+                                      }
+                                    });
+                              });
+
+      // 3. Switch Twist source (/twist_bridge/switch: auto <-> manual)
+      server_->registerAction({"twist_switch", "Switch Twist", "default", "system"},
+                              [this](const std::string& raw_json, WebViewerServer::ActionResponder respond) {
+                                std::string req_src = extractJsonStringField(raw_json, "source");
+                                std::string target_topic;
+                                if (req_src == "auto" || req_src == auto_cmd_vel_topic_) {
+                                  target_topic = auto_cmd_vel_topic_;
+                                } else if (req_src == "manual" || req_src == manual_cmd_vel_topic_) {
+                                  target_topic = manual_cmd_vel_topic_;
+                                } else if (!req_src.empty() && req_src[0] == '/') {
+                                  target_topic = req_src;
+                                } else {
+                                  respond(false, "Unsupported twist source: " + req_src);
+                                  return;
+                                }
+                                std_msgs::msg::String msg;
+                                msg.data = target_topic;
+                                if (twist_switch_pub_) twist_switch_pub_->publish(msg);
+                                {
+                                  std::lock_guard<std::mutex> lock(nav_mtx_);
+                                  active_twist_source_ = target_topic;
+                                  manual_cmd_active_   = false;
+                                }
+                                if (target_topic == manual_cmd_vel_topic_ && manual_cmd_pub_) {
+                                  manual_cmd_pub_->publish(geometry_msgs::msg::Twist{});
+                                }
+                                publishSystemState();
+                                respond(true, "Switched mode to: " + std::string(target_topic == manual_cmd_vel_topic_ ? "MANUAL" : "AUTO"));
+                              });
+
+      // 4. Emergency Stop (/twist_bridge/ems)
+      server_->registerAction({"emergency_stop", "Emergency Stop", "danger", "system"},
+                              [this](const std::string& raw_json, WebViewerServer::ActionResponder respond) {
+                                bool enable = extractJsonBoolField(raw_json, "enable", true);
+                                if (enable) {
+                                  {
+                                    std::lock_guard<std::mutex> lock(nav_mtx_);
+                                    manual_cmd_active_ = false;
+                                  }
+                                  if (manual_cmd_pub_) manual_cmd_pub_->publish(geometry_msgs::msg::Twist{});
+                                }
+                                if (!twist_ems_cli_ || !twist_ems_cli_->service_is_ready()) {
+                                  respond(false, "Service '" + twist_ems_service_ + "' is not available.");
+                                  return;
+                                }
+                                auto req  = std::make_shared<std_srvs::srv::SetBool::Request>();
+                                req->data = enable;
+                                twist_ems_cli_->async_send_request(
+                                    req, [this, enable, respond](rclcpp::Client<std_srvs::srv::SetBool>::SharedFuture fut) {
+                                      try {
+                                        auto res = fut.get();
+                                        if (res->success) {
+                                          {
+                                            std::lock_guard<std::mutex> lock(nav_mtx_);
+                                            ems_active_ = enable;
+                                          }
+                                          if (!shutting_down_) publishSystemState();
+                                        }
+                                        respond(res->success, res->message.empty()
+                                                                  ? (enable ? "Emergency stop ON" : "Emergency stop OFF")
+                                                                  : res->message);
+                                      } catch (const std::exception& e) {
+                                        respond(false, std::string("Emergency stop error: ") + e.what());
+                                      }
+                                    });
+                              });
+
+      // 5. Manual Joystick Twist (/manual/cmd_vel)
+      server_->registerAction({"manual_twist", "Manual Twist", "default", "system"},
+                              [this](const std::string& raw_json, WebViewerServer::ActionResponder respond) {
+                                bool stop_req = extractJsonBoolField(raw_json, "stop", false);
+                                double vx     = extractJsonDoubleField(raw_json, "vx", 0.0);
+                                double vy     = extractJsonDoubleField(raw_json, "vy", 0.0);
+                                double w      = extractJsonDoubleField(raw_json, "w", 0.0);
+                                if (!std::isfinite(vx)) vx = 0.0;
+                                if (!std::isfinite(vy)) vy = 0.0;
+                                if (!std::isfinite(w)) w = 0.0;
+
+                                bool ems_now = false;
+                                {
+                                  std::lock_guard<std::mutex> lock(nav_mtx_);
+                                  ems_now = ems_active_;
+                                }
+                                geometry_msgs::msg::Twist tw;
+                                if (!stop_req && !ems_now) {
+                                  tw.linear.x  = std::clamp(vx, -manual_max_vx_, manual_max_vx_);
+                                  tw.linear.y  = manual_holonomic_ ? std::clamp(vy, -manual_max_vy_, manual_max_vy_) : 0.0;
+                                  tw.angular.z = std::clamp(w, -manual_max_w_, manual_max_w_);
+                                }
+                                const bool nonzero = (std::abs(tw.linear.x) > 1e-4 || std::abs(tw.linear.y) > 1e-4 ||
+                                                      std::abs(tw.angular.z) > 1e-4);
+                                {
+                                  std::lock_guard<std::mutex> lock(nav_mtx_);
+                                  manual_cmd_active_    = nonzero;
+                                  last_manual_cmd_time_ = std::chrono::steady_clock::now();
+                                }
+                                if (manual_cmd_pub_) manual_cmd_pub_->publish(tw);
+                                respond(true, "");
+                              });
+    }
+
+    /**
      * @brief Register system control web actions for SLAM launch, rosbag, maps, configs, diagnostics, and shutdown
      */
     void registerSystemActions() {
-      // 1. SLAM Launch 起動
+      // 1. SLAM Launch 起動（simple_localization との排他制御付き）
       server_->registerAction({"slam_start", "Start SLAM", "primary", "system"},
                               [this](const std::string& raw_json, WebViewerServer::ActionResponder respond) {
                                 std::string launch_file = extractJsonStringField(raw_json, "launch_file");
+                                bool stop_peer          = extractJsonBoolField(raw_json, "stop_peer", false);
                                 if (launch_file.empty()) {
                                   respond(false, "Launch file is not specified.");
                                   return;
                                 }
 
-                                auto files = scanLaunchFiles(getLaunchSearchDirs());
-                                std::string matched_path;
-                                for (const auto& f : files) {
-                                  if (f.name == launch_file) {
-                                    matched_path = f.path;
-                                    break;
-                                  }
+                                auto conflict = detectPeerConflict();
+                                if (conflict.active && !stop_peer) {
+                                  std::string payload = "{\"type\":\"launch_conflict\",\"target_launch\":\"" +
+                                                        escapeJsonString(launch_file) + "\",\"conflict\":" +
+                                                        serializeConflictJson(conflict) + "}";
+                                  server_->broadcastJson(payload);
+                                  respond(false, "simple_localization が起動中のため SLAM を起動できません。先に停止してください。");
+                                  return;
                                 }
-                                if (matched_path.empty()) {
-                                  respond(false, "Launch file not found: " + launch_file);
+
+                                if (conflict.active && stop_peer) {
+                                  std::thread([this, launch_file, respond]() {
+                                    std::string stop_msg;
+                                    if (!stopPeerLocalization(stop_msg)) {
+                                      if (!shutting_down_) publishSystemState();
+                                      respond(false, stop_msg);
+                                      return;
+                                    }
+                                    std::string err;
+                                    bool ok = startManagedSlamLaunch(launch_file, err);
+                                    respond(ok, ok ? ("Stopped Localization & started SLAM: " + launch_file) : err);
+                                  }).detach();
                                   return;
                                 }
 
                                 std::string err;
-                                bool ok = false;
-                                {
-                                  std::lock_guard<std::mutex> lock(sys_mtx_);
-                                  ok = slam_proc_.start({"ros2", "launch", matched_path}, launch_file, matched_path, err);
-                                }
-                                publishSystemState();
-                                if (ok) {
-                                  RCLCPP_INFO(this->get_logger(), "Started SLAM launch: %s (%s)", launch_file.c_str(), matched_path.c_str());
-                                  respond(true, "Started SLAM: " + launch_file);
-                                } else {
-                                  RCLCPP_WARN(this->get_logger(), "Failed to start SLAM launch: %s", err.c_str());
-                                  respond(false, err);
-                                }
+                                bool ok = startManagedSlamLaunch(launch_file, err);
+                                respond(ok, ok ? ("Started SLAM: " + launch_file) : err);
+                              });
+
+      // 1.5 競合中の simple_localization を停止
+      server_->registerAction({"stop_peer_launch", "Stop Localization", "danger", "system"},
+                              [this](const std::string& /*raw_json*/, WebViewerServer::ActionResponder respond) {
+                                std::thread([this, respond]() {
+                                  std::string msg;
+                                  bool ok = stopPeerLocalization(msg);
+                                  if (!shutting_down_) publishSystemState();
+                                  respond(ok, msg);
+                                }).detach();
                               });
 
       // 2. SLAM Launch 停止
@@ -1122,11 +1661,40 @@ namespace simple_slam {
         metrics = last_metrics_;
       }
 
+      // Detect whether SLAM nodes are active (either managed by slam_proc_ or started externally)
+      bool slam_nodes_active = slam_st.running;
+      if (!slam_nodes_active) {
+        try {
+          for (const auto& full : this->get_node_names()) {
+            std::string base = full;
+            auto slash       = base.find_last_of('/');
+            if (slash != std::string::npos) base = base.substr(slash + 1);
+            if (base == "pose_graph_optimizer" || base == "map_builder" || base == "loop_closure") {
+              slam_nodes_active = true;
+              break;
+            }
+          }
+        } catch (const std::exception&) {
+        }
+      }
+
       if (viewer_registry_pub_) {
         std_msgs::msg::String reg_msg;
         reg_msg.data = "{\"id\":\"simple_slam\",\"label\":\"simple_slam\",\"description\":\"SLAM / Mapping\",\"port\":" +
-                       std::to_string(server_port_) + "}";
+                       std::to_string(server_port_) + ",\"launch_running\":" + (slam_nodes_active ? "true" : "false") +
+                       ",\"launch_file\":\"" + escapeJsonString(slam_st.label) + "\"}";
         viewer_registry_pub_->publish(reg_msg);
+      }
+
+      const auto conflict   = detectPeerConflict();
+      const auto nav_av     = detectMpcNavigation();
+      const char* act_mode  = slam_nodes_active ? "slam" : (conflict.active ? "localization" : "none");
+      std::string twist_mode;
+      bool ems_now = false;
+      {
+        std::lock_guard<std::mutex> lock(nav_mtx_);
+        twist_mode = (active_twist_source_ == manual_cmd_vel_topic_) ? "manual" : "auto";
+        ems_now    = ems_active_;
       }
 
       std::vector<peer_viewer_info_t> active_peers;
@@ -1144,7 +1712,20 @@ namespace simple_slam {
       }
 
       std::ostringstream ss;
-      ss << "{\"type\":\"system_state\",\"launch_dir\":\"" << escapeJsonString(current_launch_dir) << "\",\"launch_files\":[";
+      ss << "{\"type\":\"system_state\",\"launch_dir\":\"" << escapeJsonString(current_launch_dir)
+         << "\",\"default_launch_file\":\"" << escapeJsonString(default_launch_file_)
+         << "\",\"active_mode\":\"" << act_mode
+         << "\",\"conflict\":" << serializeConflictJson(conflict)
+         << ",\"nav\":{\"available\":" << (nav_av.available ? "true" : "false")
+         << ",\"can_manual\":" << (nav_av.can_manual ? "true" : "false")
+         << ",\"can_goal\":" << (nav_av.can_goal ? "true" : "false")
+         << ",\"twist_mode\":\"" << twist_mode
+         << "\",\"ems\":" << (ems_now ? "true" : "false")
+         << ",\"max_vx\":" << manual_max_vx_
+         << ",\"max_vy\":" << manual_max_vy_
+         << ",\"max_w\":" << manual_max_w_
+         << ",\"holonomic\":" << (manual_holonomic_ ? "true" : "false") << "}"
+         << ",\"launch_files\":[";
       for (size_t i = 0; i < launch_files.size(); ++i) {
         if (i > 0) ss << ",";
         ss << "{\"name\":\"" << escapeJsonString(launch_files[i].name) << "\",\"path\":\"" << escapeJsonString(launch_files[i].path) << "\"}";
@@ -1176,10 +1757,14 @@ namespace simple_slam {
         ss << "{\"name\":\"" << escapeJsonString(kv.first) << "\",\"type\":\"" << escapeJsonString(type_name) << "\"}";
       }
       ss << "],\"viewers\":[{\"id\":\"simple_slam\",\"label\":\"simple_slam\",\"description\":\"SLAM / Mapping\",\"port\":" << server_port_
-         << ",\"online\":true,\"current\":true}";
+         << ",\"online\":true,\"current\":true,\"launch_running\":" << (slam_nodes_active ? "true" : "false")
+         << ",\"launch_file\":\"" << escapeJsonString(slam_st.label) << "\"}";
       for (const auto& pv : active_peers) {
+        const bool pv_run = pv.launch_running || (pv.id == "simple_localization" && conflict.active) ||
+                            (pv.id == "mpc_navigation" && nav_av.available);
         ss << ",{\"id\":\"" << escapeJsonString(pv.id) << "\",\"label\":\"" << escapeJsonString(pv.label) << "\",\"description\":\""
-           << escapeJsonString(pv.description) << "\",\"port\":" << pv.port << ",\"online\":true,\"current\":false}";
+           << escapeJsonString(pv.description) << "\",\"port\":" << pv.port << ",\"online\":true,\"current\":false,\"launch_running\":"
+           << (pv_run ? "true" : "false") << ",\"launch_file\":\"" << escapeJsonString(pv.launch_file) << "\"}";
       }
       ss << "]}";
 
@@ -1539,6 +2124,22 @@ namespace simple_slam {
      * @brief Look up current robot map and odometry poses via TF and publish pose and point count stats
      */
     void publishPoseAndStats() {
+      // Deadman safety timeout for manual joystick commands
+      {
+        bool need_zero = false;
+        {
+          std::lock_guard<std::mutex> lock(nav_mtx_);
+          if (manual_cmd_active_ && last_manual_cmd_time_.time_since_epoch().count() > 0 &&
+              std::chrono::duration<double>(std::chrono::steady_clock::now() - last_manual_cmd_time_).count() > manual_timeout_sec_) {
+            manual_cmd_active_ = false;
+            need_zero          = true;
+          }
+        }
+        if (need_zero && manual_cmd_pub_) {
+          manual_cmd_pub_->publish(geometry_msgs::msg::Twist{});
+        }
+      }
+
       if (server_->clientCount() == 0) return;
       Eigen::Matrix4f map_to_odom = lookupMapToOdom();
 
@@ -1576,6 +2177,18 @@ namespace simple_slam {
         }
       }
 
+      bool has_goal_now = false;
+      Eigen::Vector4d goal_now(0.0, 0.0, 0.0, 0.0);
+      bool ems_now = false;
+      std::string twist_mode_now;
+      {
+        std::lock_guard<std::mutex> lock(nav_mtx_);
+        has_goal_now   = has_goal_;
+        goal_now       = goal_pose_;
+        ems_now        = ems_active_;
+        twist_mode_now = (active_twist_source_ == manual_cmd_vel_topic_) ? "manual" : "auto";
+      }
+
       std::ostringstream ss;
       ss << std::fixed << std::setprecision(4);
       ss << "{\"type\":\"pose\",\"has_pose\":" << (has_pose ? "true" : "false") << ",\"source\":\"" << escapeJsonString(pose_source)
@@ -1583,7 +2196,13 @@ namespace simple_slam {
       appendMat4Json(ss, latest_pose);
       ss << ",\"has_odom\":" << (has_odom ? "true" : "false") << ",\"odom_pose\":";
       appendMat4Json(ss, odom_pose);
-      ss << ",\"counts\":{\"global\":" << global_pt_count_.load() << ",\"local\":" << local_pt_count_.load()
+      if (has_goal_now) {
+        ss << ",\"goal\":[" << goal_now.x() << "," << goal_now.y() << "," << goal_now.z() << "," << goal_now.w() << "]";
+      } else {
+        ss << ",\"goal\":null";
+      }
+      ss << ",\"ems\":" << (ems_now ? "true" : "false") << ",\"twist_mode\":\"" << twist_mode_now
+         << "\",\"counts\":{\"global\":" << global_pt_count_.load() << ",\"local\":" << local_pt_count_.load()
          << ",\"current\":" << current_pt_count_.load() << ",\"path\":" << path_pt_count_.load()
          << "},\"clients\":" << server_->clientCount() << "}";
 
