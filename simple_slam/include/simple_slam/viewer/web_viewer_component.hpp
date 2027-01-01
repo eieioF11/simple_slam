@@ -98,6 +98,15 @@ namespace simple_slam {
       default_map_dir_    = param<std::string>("web_viewer.default_map_dir", "~/map");
       active_map_dir_     = default_map_dir_;
       shutdown_command_   = param<std::string>("web_viewer.shutdown_command", "");
+      plugins_config_path_ = param<std::string>("web_viewer.plugins_config", "");
+      if (plugins_config_path_.empty()) {
+        try {
+          std::string bringup_dir = ament_index_cpp::get_package_share_directory("nav11_bringup");
+          std::string cand = bringup_dir + "/config/plugins.json";
+          if (std::filesystem::exists(cand)) plugins_config_path_ = cand;
+        } catch (const std::exception&) {
+        }
+      }
 
       map_frame_id_  = param<std::string>("web_viewer.map_frame_id", "map");
       odom_frame_id_ = param<std::string>("web_viewer.odom_frame_id", "odom");
@@ -443,6 +452,7 @@ namespace simple_slam {
     rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr planner_end_cli_;
 
     // Optional slam_explorer plugin bridge state
+    std::string plugins_config_path_;
     std::mutex explorer_mtx_;
     std::string explorer_state_ = "idle";
     std::chrono::steady_clock::time_point explorer_last_seen_{};
@@ -859,10 +869,25 @@ namespace simple_slam {
       return nav;
     }
 
+    bool isExplorerRegisteredInManifest() const {
+      if (plugins_config_path_.empty()) return true;
+      std::ifstream ifs(plugins_config_path_);
+      if (!ifs) return true;
+      std::ostringstream ss;
+      ss << ifs.rdbuf();
+      const std::string raw = ss.str();
+      if (raw.find("\"plugins\"") == std::string::npos) return true;
+      // Verify "id": "slam_explorer" exists in plugins.json (handles arbitrary whitespace)
+      size_t pos = raw.find("\"slam_explorer\"");
+      if (pos == std::string::npos) return false;
+      return true;
+    }
+
     /**
      * @brief Detect whether the optional slam_explorer plugin node/services are active in the ROS graph
      */
     bool detectExplorer() {
+      if (!isExplorerRegisteredInManifest()) return false;
       if (explorer_start_cli_ && explorer_start_cli_->service_is_ready()) {
         return true;
       }

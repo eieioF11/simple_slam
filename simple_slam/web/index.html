@@ -50,6 +50,11 @@
           </button>
         </div>
         <div class="tab-group" id="system-actions">
+          <button type="button" class="tab-action-btn hidden" id="btn-plugins-panel" aria-haspopup="true" aria-expanded="false" title="有効なプラグインの表示 ON / OFF">
+            <span class="mini-dot" id="dot-plugins"></span>
+            <span id="label-plugins-btn">Plugins</span>
+            <span class="brand-caret" aria-hidden="true">&#x25BE;</span>
+          </button>
           <button class="tab-action-btn" id="btn-slam-panel" title="Launch / Stop SLAM">
             <span class="mini-dot" id="dot-slam"></span>
             <span id="label-slam-btn">SLAM</span>
@@ -78,6 +83,19 @@
         <button type="button" class="mini-btn" id="btn-viewer-refresh" title="Check viewer status">&#x21bb;</button>
       </div>
       <div class="viewer-switcher-list" id="viewer-switcher-list"></div>
+    </div>
+
+    <!-- Plugins Visibility Dropdown Popover -->
+    <div class="top-popover plugins-popover hidden" id="popover-plugins" role="dialog" aria-label="Plugins">
+      <div class="popover-header">
+        <span>Plugins 表示設定</span>
+        <button class="icon-btn" data-close-popover="popover-plugins">&times;</button>
+      </div>
+      <div class="popover-body plugins-popover-body">
+        <div class="plugin-list" id="plugin-dropdown-list">
+          <div class="topic-empty">有効なプラグインはありません</div>
+        </div>
+      </div>
     </div>
 
     <!-- Anchored Top Popovers (SLAM Launch & Rosbag Recorder) -->

@@ -150,6 +150,9 @@
         available: false,
         state: "idle",
       },
+      pluginVisible: {
+        explorer: localStorage.getItem("simple_slam_plugin_vis_explorer") !== "false",
+      },
       slam: { running: false, launch_file: "", uptime_sec: 0 },
       rosbag: { recording: false, default_dir: "~/rosbag", dir: "~/rosbag", output_path: "", duration_sec: 0, topic_count: 0 },
       topics: [],
@@ -2000,6 +2003,11 @@
     document.getElementById("btn-slam-panel").classList.remove("active");
     document.getElementById("btn-rosbag-panel").classList.remove("active");
     document.getElementById("btn-sysmon-panel").classList.remove("active");
+    const plugBtn = document.getElementById("btn-plugins-panel");
+    if (plugBtn) {
+      plugBtn.classList.remove("active");
+      plugBtn.setAttribute("aria-expanded", "false");
+    }
     const swBtn = document.getElementById("btn-viewer-switcher");
     if (swBtn) {
       swBtn.classList.remove("active");
@@ -2584,10 +2592,109 @@
     if (nav.ems && nav.joyActive) stopManualJoystick();
   }
 
+  function positionPluginsPopover() {
+    const btn = document.getElementById("btn-plugins-panel");
+    const pop = document.getElementById("popover-plugins");
+    if (!btn || !pop) return;
+    const r = btn.getBoundingClientRect();
+    const w = Math.min(310, window.innerWidth - 16);
+    const left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8));
+    pop.style.left = `${left}px`;
+    pop.style.right = "auto";
+    pop.style.top = `${r.bottom + 6}px`;
+  }
+
+  function renderPluginsDropdown() {
+    const list = document.getElementById("plugin-dropdown-list");
+    if (!list) return;
+    const exp = state.system.explorer || { available: false, state: "idle" };
+    const vis = state.system.pluginVisible || { explorer: true };
+
+    list.innerHTML = "";
+    if (!exp.available) {
+      const empty = document.createElement("div");
+      empty.className = "topic-empty";
+      empty.textContent = "有効なプラグインはありません";
+      list.appendChild(empty);
+      return;
+    }
+
+    const st = exp.state || "idle";
+    const isActive = (st === "exploring" || st === "initializing" || st === "returning_home");
+    const stLabelMap = {
+      exploring: "探索中",
+      initializing: "初期化中",
+      returning_home: "帰還中",
+      paused: "一時停止",
+      completed: "探索完了",
+      idle: "待機中",
+    };
+
+    const row = document.createElement("div");
+    row.className = "plugin-row";
+
+    const info = document.createElement("div");
+    info.className = "plugin-row-info";
+    const title = document.createElement("div");
+    title.className = "plugin-row-title";
+    const dot = document.createElement("span");
+    dot.className = "mini-dot" + (isActive ? " running" : "");
+    const nameSpan = document.createElement("span");
+    nameSpan.textContent = "自動探索 (Auto Explorer)";
+    title.appendChild(dot);
+    title.appendChild(nameSpan);
+
+    const sub = document.createElement("div");
+    sub.className = "plugin-row-sub";
+    sub.textContent = stLabelMap[st] || st;
+    info.appendChild(title);
+    info.appendChild(sub);
+
+    const sw = document.createElement("label");
+    sw.className = "plugin-switch";
+    sw.title = "自動探索コントロールの表示を ON / OFF";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = Boolean(vis.explorer);
+    cb.addEventListener("change", () => {
+      state.system.pluginVisible.explorer = cb.checked;
+      localStorage.setItem("simple_slam_plugin_vis_explorer", cb.checked ? "true" : "false");
+      updateExplorerUi();
+    });
+    const slider = document.createElement("span");
+    slider.className = "plugin-switch-slider";
+    sw.appendChild(cb);
+    sw.appendChild(slider);
+
+    row.appendChild(info);
+    row.appendChild(sw);
+    list.appendChild(row);
+  }
+
   function updateExplorerUi() {
     const exp = state.system.explorer || { available: false, state: "idle" };
+    const vis = state.system.pluginVisible || { explorer: true };
     const locked = Boolean(state.system.conflict && state.system.conflict.active);
-    const show = Boolean(exp.available) && !locked;
+    const avail = Boolean(exp.available) && !locked;
+    const show = avail && Boolean(vis.explorer);
+
+    const st = exp.state || "idle";
+    const isActive = (st === "exploring" || st === "initializing" || st === "returning_home");
+
+    const btnPlug = document.getElementById("btn-plugins-panel");
+    const dotPlug = document.getElementById("dot-plugins");
+    const lblPlug = document.getElementById("label-plugins-btn");
+    if (btnPlug) {
+      btnPlug.classList.toggle("hidden", !avail);
+      if (!avail) {
+        const pop = document.getElementById("popover-plugins");
+        if (pop) pop.classList.add("hidden");
+        btnPlug.classList.remove("active");
+      }
+    }
+    if (dotPlug) dotPlug.className = "mini-dot" + (isActive ? " running" : "");
+    if (lblPlug) lblPlug.textContent = avail ? `Plugins (${vis.explorer ? 1 : 0}/1)` : "Plugins";
+    renderPluginsDropdown();
 
     const group = document.getElementById("explorer-quick-actions");
     const btnToggle = document.getElementById("btn-explore-toggle");
@@ -2598,9 +2705,6 @@
 
     group.classList.toggle("hidden", !show);
     if (!show) return;
-
-    const st = exp.state || "idle";
-    const isActive = (st === "exploring" || st === "initializing" || st === "returning_home");
 
     btnToggle.classList.toggle("danger", isActive);
     btnToggle.classList.toggle("primary", !isActive);
@@ -3078,6 +3182,23 @@
   });
   document.getElementById("btn-goal-mode-cancel").addEventListener("click", () => setGoalMode(false));
   document.getElementById("btn-stop-nav").addEventListener("click", () => sendServerAction("stop_nav"));
+
+  const btnPluginsPanel = document.getElementById("btn-plugins-panel");
+  if (btnPluginsPanel) {
+    btnPluginsPanel.addEventListener("click", (e) => {
+      e.stopPropagation();
+      togglePopover("popover-plugins", "btn-plugins-panel", () => {
+        positionPluginsPopover();
+        renderPluginsDropdown();
+      });
+    });
+  }
+  window.addEventListener("resize", () => {
+    const ppop = document.getElementById("popover-plugins");
+    if (ppop && !ppop.classList.contains("hidden")) {
+      positionPluginsPopover();
+    }
+  });
 
   const btnExploreToggle = document.getElementById("btn-explore-toggle");
   if (btnExploreToggle) {
